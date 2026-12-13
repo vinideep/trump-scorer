@@ -1105,3 +1105,102 @@ button:disabled {
   gap: 10px;
   flex-wrap: wrap;
 }
+
+/* ==================== RUMMY 240 STYLES ==================== */
+.rummy-live-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.live-player-pill.eliminated {
+  opacity: 0.65;
+  background: var(--red-soft);
+  border-color: #fecaca;
+}
+
+.rummy-player-row {
+  background: var(--surface-2);
+  border: 1.5px solid var(--border);
+  border-left: 4px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 11px 12px;
+  margin-bottom: 9px;
+}
+
+.rummy-player-row.entered {
+  border-left-color: var(--accent);
+  background: #ffffff;
+}
+
+.rummy-player-row.will-out {
+  border-color: #fca5a5;
+  border-left-color: var(--red);
+  background: var(--red-soft);
+}
+
+.rummy-quick-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) 74px;
+  gap: 6px;
+  align-items: center;
+}
+
+@media (max-width: 520px) {
+  .rummy-quick-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rummy-score-input {
+    grid-column: span 2;
+  }
+}
+
+.rummy-type-btn {
+  height: 40px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1.5px solid var(--border);
+  color: var(--text);
+  font-weight: 800;
+  font-size: 0.78rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.rummy-type-btn.active-show {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.rummy-type-btn.active-drop {
+  background: var(--gold);
+  border-color: var(--gold-border);
+  color: #111827;
+}
+
+.rummy-type-btn.active-full {
+  background: var(--red);
+  border-color: var(--red);
+  color: #ffffff;
+}
+
+.rummy-score-input {
+  height: 40px;
+  width: 100%;
+  border-radius: 10px;
+  border: 1.5px solid var(--border);
+  background: #ffffff;
+  color: var(--text);
+  font-weight: 800;
+  font-size: 0.95rem;
+  text-align: center;
+  outline: none;
+}
+
+.rummy-score-input:focus {
+  border-color: var(--accent);
+}
