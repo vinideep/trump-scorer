@@ -65,24 +65,25 @@ button:disabled {
 .app-shell {
   max-width: 1160px;
   margin: 0 auto;
-  padding: 12px 12px 96px;
+  padding: 0 12px 104px;
 }
 
 /* ==================== TOP BAR ==================== */
 .topbar {
   position: sticky;
-  top: 8px;
+  top: 0;
   z-index: 25;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding: 10px 14px;
-  background: rgba(255, 255, 255, 0.96);
+  background: rgba(255, 255, 255, 0.98);
   backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.4);
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  border-top: none;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
-  border-radius: 16px;
+  border-radius: 0 0 16px 16px;
   margin-bottom: 14px;
   color: var(--text);
 }
@@ -471,10 +472,16 @@ button:disabled {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
   font-weight: 900;
-  font-size: 0.8rem;
-  letter-spacing: 0.03em;
+  font-size: 0.76rem;
+  letter-spacing: 0.02em;
   text-transform: uppercase;
+}
+
+.preview-header span {
+  white-space: nowrap;
 }
 
 .preview-roles {
@@ -593,10 +600,13 @@ button:disabled {
 }
 
 .live-player-role {
-  font-size: 0.64rem;
+  font-size: 0.6rem;
   font-weight: 900;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
   min-height: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Progress Bar */

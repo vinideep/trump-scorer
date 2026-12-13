@@ -1080,7 +1080,7 @@ export default function TrumpScorerPage() {
               <input
                 className="text-input"
                 type="text"
-                placeholder="Add new player name to database…"
+                placeholder="Add new player name…"
                 value={newPlayerName}
                 onChange={(e) => setNewPlayerName(e.target.value)}
                 maxLength={32}
@@ -1133,7 +1133,7 @@ export default function TrumpScorerPage() {
                     }}
                   >
                     <span>↻ Clockwise</span>
-                    <small>Flips to ↺ ACW after R10</small>
+                    <small>↺ ACW after R10</small>
                   </button>
                   <button
                     className={`dir-btn ${initialDir === 'ACW' ? 'active' : ''}`}
@@ -1143,7 +1143,7 @@ export default function TrumpScorerPage() {
                     }}
                   >
                     <span>↺ Anti-Clockwise</span>
-                    <small>Flips to ↻ CW after R10</small>
+                    <small>↻ CW after R10</small>
                   </button>
                 </div>
               </div>
