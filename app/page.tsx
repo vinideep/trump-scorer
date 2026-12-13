@@ -2,30 +2,18 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  computeHighlights,
   computeTotals,
   formatSigned,
   getRoundMeta,
   getWinners,
-  rankPlayers,
   ROUND_CARDS,
   scoreEntry,
   SUBTOTAL_CHECKPOINTS,
   type Direction,
+  type GameRecord,
   type PlayerRef,
   type RoundRecord,
 } from '@/lib/game-engine';
-import {
-  computeRummyTotals,
-  getRummyPlayerStatuses,
-  getRummyWinners,
-  isRummyGameCompleted,
-  RUMMY_FIRST_DROP,
-  RUMMY_FULL_COUNT,
-  RUMMY_MAX_POINTS,
-  RUMMY_MIDDLE_DROP,
-  type RummyRoundRecord,
-} from '@/lib/rummy-engine';
 
 interface RosterPlayer {
   id: number;
@@ -34,154 +22,60 @@ interface RosterPlayer {
   wins: number;
 }
 
-type SelectedGameType = 'trump' | 'rummy240';
-type ScreenMode = 'hub' | 'setup' | 'play' | 'gameover' | 'history';
-type ViewTab = 'play' | 'sheet';
-type TrumpPhase = 'bidding' | 'scoring';
-
-interface UniversalGameRecord {
-  id: number;
-  game_type: 'trump' | 'rummy240';
-  players: PlayerRef[];
-  first_player_idx: number;
-  initial_dir: Direction;
-  rounds: unknown[];
-  status: 'active' | 'completed';
-  winner_names: string[];
-  created_at: string;
-  updated_at: string;
+interface WakeLockSentinelLike {
+  release: () => Promise<void>;
 }
 
-/**
- * 60fps Celebratory Canvas Confetti matching green felt, gold & card suit theme
- */
-function WinnerCelebrationCanvas() {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+type ViewMode = 'setup' | 'play' | 'history';
+type RoundPhase = 'bid' | 'won';
+type MobilePlayTab = 'scorer' | 'sheet';
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    let animId: number;
-    let width = (canvas.width = window.innerWidth);
-    let height = (canvas.height = window.innerHeight);
-
-    const onResize = () => {
-      if (!canvas) return;
-      width = canvas.width = window.innerWidth;
-      height = canvas.height = window.innerHeight;
-    };
-    window.addEventListener('resize', onResize);
-
-    const colors = ['#f59e0b', '#fbbf24', '#10b981', '#059669', '#dc2626', '#7c3aed', '#ffffff', '#38bdf8'];
-    const particles = Array.from({ length: 95 }, () => ({
-      x: Math.random() * width,
-      y: Math.random() * -height * 0.8,
-      w: Math.random() * 10 + 6,
-      h: Math.random() * 7 + 4,
-      color: colors[Math.floor(Math.random() * colors.length)],
-      vx: (Math.random() - 0.5) * 3.5,
-      vy: Math.random() * 3.2 + 2.8,
-      rotation: Math.random() * 360,
-      vRot: (Math.random() - 0.5) * 9,
-      wobble: Math.random() * 12,
-    }));
-
-    let frame = 0;
-    const render = () => {
-      ctx.clearRect(0, 0, width, height);
-      frame++;
-
-      for (const p of particles) {
-        p.x += p.vx + Math.sin((frame + p.wobble) * 0.04) * 0.9;
-        p.y += p.vy;
-        p.rotation += p.vRot;
-
-        if (p.y > height + 20) {
-          p.y = -20;
-          p.x = Math.random() * width;
-        }
-
-        ctx.save();
-        ctx.translate(p.x, p.y);
-        ctx.rotate((p.rotation * Math.PI) / 180);
-        ctx.fillStyle = p.color;
-        ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
-        ctx.restore();
-      }
-
-      animId = requestAnimationFrame(render);
-    };
-
-    render();
-
-    const timer = setTimeout(() => {
-      cancelAnimationFrame(animId);
-    }, 9500);
-
-    return () => {
-      cancelAnimationFrame(animId);
-      clearTimeout(timer);
-      window.removeEventListener('resize', onResize);
-    };
-  }, []);
-
-  return <canvas ref={canvasRef} className="confetti-canvas" />;
+function haptic(ms = 10) {
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    navigator.vibrate(ms);
+  }
 }
 
-export default function CardGameScorerApp() {
-  const [selectedGameType, setSelectedGameType] = useState<SelectedGameType>('trump');
-  const [screen, setScreen] = useState<ScreenMode>('hub');
-  const [viewTab, setViewTab] = useState<ViewTab>('play');
-  const [historyFilter, setHistoryFilter] = useState<'all' | 'trump' | 'rummy240'>('all');
-
-  // Database state
+export default function TrumpScorerPage() {
+  const [view, setView] = useState<ViewMode>('setup');
+  const [mobileTab, setMobileTab] = useState<MobilePlayTab>('scorer');
   const [roster, setRoster] = useState<RosterPlayer[]>([]);
-  const [games, setGames] = useState<UniversalGameRecord[]>([]);
+  const [games, setGames] = useState<GameRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncState, setSyncState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
-  const [toast, setToast] = useState<{ msg: string; tone: 'dark' | 'success' | 'error' } | null>(null);
+  const [pendingRetry, setPendingRetry] = useState<{ game: GameRecord; rounds: RoundRecord[] } | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
 
-  // Setup state (Trump: exactly 5; Rummy: 2..9)
-  const [trumpSeats, setTrumpSeats] = useState<string[]>(['Player 1', 'Player 2', 'Player 3', 'Player 4', 'Player 5']);
-  const [trumpStarterIndex, setTrumpStarterIndex] = useState<number>(0);
-  const [trumpInitialDirection, setTrumpInitialDirection] = useState<Direction>('CW');
+  // Screen wake lock (optional convenience for table play)
+  const [keepAwake, setKeepAwake] = useState(false);
+  const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
 
-  const [rummySeats, setRummySeats] = useState<string[]>(['Player 1', 'Player 2', 'Player 3', 'Player 4']);
-  const [rummyDealerIndex, setRummyDealerIndex] = useState<number>(0);
-
+  // Setup state
+  const [seats, setSeats] = useState<(PlayerRef | null)[]>([null, null, null, null, null]);
+  const [firstPlayerIdx, setFirstPlayerIdx] = useState<number>(0);
+  const [initialDir, setInitialDir] = useState<Direction>('CW');
   const [newPlayerName, setNewPlayerName] = useState('');
+  const [rosterFilter, setRosterFilter] = useState('');
   const [manageRoster, setManageRoster] = useState(false);
 
   // Active game state
-  const [activeGame, setActiveGame] = useState<UniversalGameRecord | null>(null);
-
-  // Trump active states
-  const [trumpPhase, setTrumpPhase] = useState<TrumpPhase>('bidding');
-  const [trumpActivePlayerIdx, setTrumpActivePlayerIdx] = useState<number>(0);
-  const [trumpBids, setTrumpBids] = useState<(number | null)[]>([null, null, null, null, null]);
-  const [trumpWons, setTrumpWons] = useState<(number | null)[]>([null, null, null, null, null]);
-
-  // Rummy active states
-  const [rummyScores, setRummyScores] = useState<(number | null)[]>([null, null, null, null]);
-  const [rummyTypes, setRummyTypes] = useState<('show' | 'drop' | 'middle' | 'full' | 'manual' | 'out')[]>([
-    'manual',
-    'manual',
-    'manual',
-    'manual',
-  ]);
+  const [activeGame, setActiveGame] = useState<GameRecord | null>(null);
+  const [phase, setPhase] = useState<RoundPhase>('bid');
+  const [draftBids, setDraftBids] = useState<(number | null)[]>([null, null, null, null, null]);
+  const [draftWon, setDraftWon] = useState<(number | null)[]>([null, null, null, null, null]);
+  const [focusedTurnPos, setFocusedTurnPos] = useState<number>(0);
+  const rowRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
   // Modals
   const [showSchedule, setShowSchedule] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
+  const [editingRoundIdx, setEditingRoundIdx] = useState<number | null>(null);
+  const [editBids, setEditBids] = useState<number[]>([0, 0, 0, 0, 0]);
+  const [editWon, setEditWon] = useState<number[]>([0, 0, 0, 0, 0]);
 
-  const showToast = useCallback((msg: string, tone: 'dark' | 'success' | 'error' = 'dark') => {
-    setToast({ msg, tone });
-    setTimeout(() => {
-      setToast((curr) => (curr?.msg === msg ? null : curr));
-    }, 2500);
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 2600);
   }, []);
 
   const loadAllData = useCallback(async () => {
@@ -193,7 +87,7 @@ export default function CardGameScorerApp() {
       if (Array.isArray(pData.players)) setRoster(pData.players);
       if (Array.isArray(gData.games)) setGames(gData.games);
     } catch {
-      showToast('Could not reach database. Check connection.', 'error');
+      showToast('Could not reach database. Check DATABASE_URL.');
     } finally {
       setLoading(false);
     }
@@ -203,32 +97,82 @@ export default function CardGameScorerApp() {
     loadAllData();
   }, [loadAllData]);
 
-  // Current seating list
-  const currentSeats = selectedGameType === 'trump' ? trumpSeats : rummySeats;
-  const setCurrentSeats = selectedGameType === 'trump' ? setTrumpSeats : setRummySeats;
+  // Manage Screen Wake Lock
+  const toggleWakeLock = async () => {
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
+    };
+    if (!nav.wakeLock) {
+      showToast('Keep-awake not supported on this browser');
+      return;
+    }
+    if (keepAwake) {
+      try {
+        await wakeLockRef.current?.release();
+      } catch {
+        // ignore release error
+      }
+      wakeLockRef.current = null;
+      setKeepAwake(false);
+      showToast('Screen sleep restored');
+      return;
+    }
+    try {
+      wakeLockRef.current = await nav.wakeLock.request('screen');
+      setKeepAwake(true);
+      showToast('Screen will stay awake during play');
+    } catch {
+      showToast('Could not enable screen awake');
+    }
+  };
 
-  const toggleRosterPlayer = (p: RosterPlayer) => {
-    const existingIdx = currentSeats.indexOf(p.name);
-    if (existingIdx !== -1) {
-      const next = [...currentSeats];
-      next[existingIdx] = `Player ${existingIdx + 1}`;
-      setCurrentSeats(next);
+  useEffect(() => {
+    return () => {
+      wakeLockRef.current?.release().catch(() => {});
+    };
+  }, []);
+
+  // --- Roster Management & 1-Tap Selection ---
+
+  const filteredRoster = useMemo(() => {
+    const q = rosterFilter.trim().toLowerCase();
+    if (!q) return roster;
+    return roster.filter((p) => p.name.toLowerCase().includes(q));
+  }, [roster, rosterFilter]);
+
+  const toggleRosterPlayer = (player: RosterPlayer) => {
+    haptic(8);
+    const existingSeat = seats.findIndex((s) => s?.id === player.id);
+    if (existingSeat !== -1) {
+      const next = [...seats];
+      next[existingSeat] = null;
+      setSeats(next);
       return;
     }
-    const emptyIdx = currentSeats.findIndex((name, idx) => name === `Player ${idx + 1}` || name.trim() === '');
+    const emptyIdx = seats.findIndex((s) => s === null);
     if (emptyIdx === -1) {
-      showToast('All seat slots are filled. Tap a seat name to replace.', 'dark');
+      showToast('All 5 seats are filled. Tap a player to unseat first.');
       return;
     }
-    const next = [...currentSeats];
-    next[emptyIdx] = p.name;
-    setCurrentSeats(next);
+    const next = [...seats];
+    next[emptyIdx] = { id: player.id, name: player.name };
+    setSeats(next);
+  };
+
+  const applyLastFivePlayers = () => {
+    const lastGame = games[0];
+    if (!lastGame || lastGame.players.length !== 5) return;
+    haptic(12);
+    setSeats(lastGame.players.map((p) => ({ id: p.id, name: p.name })));
+    showToast('Loaded last game lineup');
   };
 
   const handleAddPlayer = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newPlayerName.trim();
-    if (!trimmed) return;
+    if (!trimmed || isSubmitting) return;
+
+    setIsSubmitting(true);
     setSyncState('saving');
     try {
       const res = await fetch('/api/players', {
@@ -238,200 +182,135 @@ export default function CardGameScorerApp() {
       });
       const data = await res.json();
       if (!res.ok) {
-        showToast(data.error || 'Failed to add player', 'error');
+        showToast(data.error || 'Could not add player');
         setSyncState('error');
         return;
       }
-      setRoster((prev) => [...prev, data.player].sort((a, b) => a.name.localeCompare(b.name)));
+      const created: RosterPlayer = data.player;
+      setRoster((prev) =>
+        [...prev, created].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+      );
       setNewPlayerName('');
       setSyncState('saved');
 
-      const emptyIdx = currentSeats.findIndex((name, idx) => name === `Player ${idx + 1}` || name.trim() === '');
+      const emptyIdx = seats.findIndex((s) => s === null);
       if (emptyIdx !== -1) {
-        const next = [...currentSeats];
-        next[emptyIdx] = data.player.name;
-        setCurrentSeats(next);
+        const next = [...seats];
+        next[emptyIdx] = { id: created.id, name: created.name };
+        setSeats(next);
       }
-      showToast(`Added "${data.player.name}" to roster`, 'success');
+      showToast(`Added "${created.name}"`);
     } catch {
       setSyncState('error');
-      showToast('Network error adding player', 'error');
+      showToast('Network error adding player');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
-  const handleDeletePlayer = async (p: RosterPlayer) => {
+  const handleDeletePlayer = async (player: RosterPlayer) => {
     setSyncState('saving');
     try {
-      const res = await fetch(`/api/players/${p.id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/players/${player.id}`, { method: 'DELETE' });
       if (!res.ok) throw new Error();
-      setRoster((prev) => prev.filter((item) => item.id !== p.id));
-      setCurrentSeats((prev) => prev.map((s) => (s === p.name ? 'Player' : s)));
+      setRoster((prev) => prev.filter((p) => p.id !== player.id));
+      setSeats((prev) => prev.map((s) => (s?.id === player.id ? null : s)));
       setSyncState('saved');
-      showToast(`Removed "${p.name}"`, 'dark');
+      showToast(`Removed "${player.name}"`);
     } catch {
       setSyncState('error');
-      showToast('Failed to delete player', 'error');
+      showToast('Failed to delete player');
     }
   };
 
-  const moveSeat = (idx: number, delta: number) => {
-    const target = idx + delta;
-    if (target < 0 || target >= currentSeats.length) return;
-    const next = [...currentSeats];
-    [next[idx], next[target]] = [next[target], next[idx]];
-    setCurrentSeats(next);
+  const swapSeats = (idxA: number, idxB: number) => {
+    if (idxB < 0 || idxB > 4) return;
+    haptic(8);
+    const next = [...seats];
+    [next[idxA], next[idxB]] = [next[idxB], next[idxA]];
+    setSeats(next);
   };
 
-  const addRummySeat = () => {
-    if (rummySeats.length >= 9) {
-      showToast('Maximum 9 players allowed in Rummy 240', 'dark');
-      return;
-    }
-    setRummySeats((prev) => [...prev, `Player ${prev.length + 1}`]);
+  const allFiveSeated = seats.every((s) => s !== null);
+
+  // --- Start / Resume / Sync Games ---
+
+  const resetRoundDrafts = () => {
+    setPhase('bid');
+    setDraftBids([null, null, null, null, null]);
+    setDraftWon([null, null, null, null, null]);
+    setFocusedTurnPos(0);
   };
 
-  const removeRummySeat = (idx: number) => {
-    if (rummySeats.length <= 2) {
-      showToast('Minimum 2 players required for Rummy', 'dark');
-      return;
-    }
-    setRummySeats((prev) => prev.filter((_, i) => i !== idx));
-  };
-
-  // Navigate to setup for chosen game
-  const chooseGame = (type: SelectedGameType) => {
-    setSelectedGameType(type);
-    setScreen('setup');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
-
-  // Start & Resume Game
   const handleStartGame = async () => {
-    const seatsToUse = selectedGameType === 'trump' ? trumpSeats : rummySeats;
-    const players: PlayerRef[] = seatsToUse.map((name, i) => {
-      const found = roster.find((r) => r.name.toLowerCase() === name.toLowerCase());
-      return { id: found ? found.id : i + 1, name: name.trim() || `Player ${i + 1}` };
-    });
-
+    if (!allFiveSeated || isSubmitting) return;
+    haptic(15);
+    setIsSubmitting(true);
     setSyncState('saving');
     try {
       const res = await fetch('/api/games', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          game_type: selectedGameType,
-          players,
-          first_player_idx: selectedGameType === 'trump' ? trumpStarterIndex : rummyDealerIndex,
-          initial_dir: selectedGameType === 'trump' ? trumpInitialDirection : 'CW',
+          players: seats as PlayerRef[],
+          first_player_idx: firstPlayerIdx,
+          initial_dir: initialDir,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
-
       setActiveGame(data.game);
       setGames((prev) => [data.game, ...prev]);
-
-      if (selectedGameType === 'trump') {
-        const meta = getRoundMeta(0, trumpStarterIndex, trumpInitialDirection);
-        setTrumpPhase('bidding');
-        setTrumpActivePlayerIdx(meta.starterIdx);
-        setTrumpBids([null, null, null, null, null]);
-        setTrumpWons([null, null, null, null, null]);
-      } else {
-        setRummyScores(new Array(players.length).fill(null));
-        setRummyTypes(new Array(players.length).fill('manual'));
-      }
-
-      setScreen('play');
-      setViewTab('play');
+      resetRoundDrafts();
+      setMobileTab('scorer');
+      setView('play');
       setSyncState('saved');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch {
       setSyncState('error');
-      showToast('Failed to start game in database', 'error');
+      showToast('Failed to create game in database');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
-  const resumeGame = (g: UniversalGameRecord) => {
-    setActiveGame(g);
-    setSelectedGameType(g.game_type);
-
-    if (g.game_type === 'trump') {
-      setTrumpSeats(g.players.map((p) => p.name));
-      setTrumpStarterIndex(g.first_player_idx);
-      setTrumpInitialDirection(g.initial_dir);
-
-      if (g.rounds.length >= 19) {
-        setScreen('gameover');
-      } else {
-        const meta = getRoundMeta(g.rounds.length, g.first_player_idx, g.initial_dir);
-        setTrumpPhase('bidding');
-        setTrumpActivePlayerIdx(meta.starterIdx);
-        setTrumpBids([null, null, null, null, null]);
-        setTrumpWons([null, null, null, null, null]);
-        setScreen('play');
-        setViewTab('play');
-      }
-    } else {
-      setRummySeats(g.players.map((p) => p.name));
-      setRummyDealerIndex(g.first_player_idx);
-
-      const rummyRounds = g.rounds as RummyRoundRecord[];
-      if (isRummyGameCompleted(g.players, rummyRounds)) {
-        setScreen('gameover');
-      } else {
-        setRummyScores(new Array(g.players.length).fill(null));
-        setRummyTypes(new Array(g.players.length).fill('manual'));
-        setScreen('play');
-        setViewTab('play');
-      }
-    }
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
-
-  const persistUniversalRounds = async (g: UniversalGameRecord, nextRounds: unknown[]) => {
-    let status = 'active';
-    let winners: string[] = [];
-
-    if (g.game_type === 'rummy240') {
-      const rRounds = nextRounds as RummyRoundRecord[];
-      status = isRummyGameCompleted(g.players, rRounds) ? 'completed' : 'active';
-      winners = getRummyWinners(g.players, rRounds);
-    } else {
-      const tRounds = nextRounds as RoundRecord[];
-      status = tRounds.length >= 19 ? 'completed' : 'active';
-      winners = getWinners(g.players, tRounds);
-    }
-
-    const optimistic: UniversalGameRecord = {
-      ...g,
+  const persistRounds = async (game: GameRecord, nextRounds: RoundRecord[]) => {
+    const optimistic: GameRecord = {
+      ...game,
       rounds: nextRounds,
-      status: status as 'active' | 'completed',
-      winner_names: winners,
+      status: nextRounds.length >= 19 ? 'completed' : 'active',
+      winner_names: getWinners(game.players, nextRounds),
     };
-
     setActiveGame(optimistic);
-    setGames((prev) => prev.map((item) => (item.id === g.id ? optimistic : item)));
+    setGames((prev) => prev.map((g) => (g.id === game.id ? optimistic : g)));
     setSyncState('saving');
+    setPendingRetry(null);
 
     try {
-      const res = await fetch(`/api/games/${g.id}`, {
+      const res = await fetch(`/api/games/${game.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rounds: nextRounds, status, winner_names: winners }),
+        body: JSON.stringify({ rounds: nextRounds }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error();
       setActiveGame(data.game);
-      setGames((prev) => prev.map((item) => (item.id === g.id ? data.game : item)));
+      setGames((prev) => prev.map((g) => (g.id === game.id ? data.game : g)));
       setSyncState('saved');
       if (data.game.status === 'completed') {
         loadAllData();
       }
     } catch {
       setSyncState('error');
-      showToast('Failed to save to database', 'error');
+      setPendingRetry({ game, rounds: nextRounds });
+      showToast('Save failed — tap Retry in top bar');
     }
+  };
+
+  const handleRetrySave = async () => {
+    if (!pendingRetry || isSubmitting) return;
+    setIsSubmitting(true);
+    await persistRounds(pendingRetry.game, pendingRetry.rounds);
+    setIsSubmitting(false);
   };
 
   const handleDeleteGame = async (gameId: number) => {
@@ -440,719 +319,699 @@ export default function CardGameScorerApp() {
       setGames((prev) => prev.filter((g) => g.id !== gameId));
       if (activeGame?.id === gameId) {
         setActiveGame(null);
-        setScreen('hub');
+        setView('setup');
       }
-      showToast('Game deleted', 'dark');
+      showToast('Game deleted');
     } catch {
-      showToast('Failed to delete game', 'error');
+      showToast('Failed to delete game');
     }
   };
 
-  // --- TRUMP Active Round Calculations ---
-  const trumpRounds = (activeGame?.rounds ?? []) as RoundRecord[];
-  const currentTrumpMeta = useMemo(() => {
-    if (!activeGame || activeGame.game_type !== 'trump' || trumpRounds.length >= 19) return null;
-    return getRoundMeta(trumpRounds.length, activeGame.first_player_idx, activeGame.initial_dir);
-  }, [activeGame, trumpRounds.length]);
+  const openGame = (game: GameRecord) => {
+    setActiveGame(game);
+    resetRoundDrafts();
+    setMobileTab(game.status === 'completed' ? 'sheet' : 'scorer');
+    setView('play');
+  };
 
-  const totalTrumpBids = trumpBids.reduce<number>((acc, v) => acc + (v ?? 0), 0);
-  const allTrumpBidsDone = trumpBids.every((v) => v !== null);
-  const totalTrumpWons = trumpWons.reduce<number>((acc, v) => acc + (v ?? 0), 0);
-  const allTrumpWonsDone = trumpWons.every((v) => v !== null);
+  // --- Active Round Calculations ---
 
-  const confirmTrumpRound = async () => {
-    if (!activeGame || !currentTrumpMeta) return;
-    if (!allTrumpBidsDone || !allTrumpWonsDone || totalTrumpWons !== currentTrumpMeta.cards) {
-      showToast(`Total tricks won is ${totalTrumpWons}, must equal ${currentTrumpMeta.cards}.`, 'error');
-      return;
+  const currentRoundIdx = activeGame ? activeGame.rounds.length : 0;
+  const isCompleted = activeGame ? activeGame.rounds.length >= 19 : false;
+
+  const currentMeta = useMemo(() => {
+    if (!activeGame || isCompleted) return null;
+    return getRoundMeta(currentRoundIdx, activeGame.first_player_idx, activeGame.initial_dir);
+  }, [activeGame, currentRoundIdx, isCompleted]);
+
+  const liveTotals = useMemo(() => {
+    if (!activeGame) return [0, 0, 0, 0, 0];
+    return computeTotals(activeGame.rounds);
+  }, [activeGame]);
+
+  const topLiveScore = useMemo(() => Math.max(...liveTotals), [liveTotals]);
+
+  const bidsEnteredCount = draftBids.filter((v) => v !== null).length;
+  const sumBids = draftBids.reduce<number>((acc, v) => acc + (v ?? 0), 0);
+  const allBidsEntered = bidsEnteredCount === 5;
+
+  const wonEnteredCount = draftWon.filter((v) => v !== null).length;
+  const sumWon = draftWon.reduce<number>((acc, v) => acc + (v ?? 0), 0);
+  const allWonEntered = wonEnteredCount === 5;
+  const remainingTricks = currentMeta ? currentMeta.cards - sumWon : 0;
+
+  const singleUnfilledWonSeat = useMemo(() => {
+    if (wonEnteredCount !== 4) return null;
+    const idx = draftWon.findIndex((v) => v === null);
+    return idx === -1 ? null : idx;
+  }, [draftWon, wonEnteredCount]);
+
+  const focusNextRow = (nextPos: number) => {
+    setFocusedTurnPos(nextPos);
+    const el = rowRefs.current[nextPos];
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
+  };
 
-    const newRecord: RoundRecord = {
-      roundNumber: currentTrumpMeta.roundNumber,
-      cards: currentTrumpMeta.cards,
-      bids: trumpBids as number[],
-      won: trumpWons as number[],
-    };
+  const handlePickBid = (seatIdx: number, turnPos: number, val: number) => {
+    haptic(8);
+    const next = [...draftBids];
+    next[seatIdx] = val;
+    setDraftBids(next);
+    if (turnPos < 4) focusNextRow(turnPos + 1);
+  };
 
-    const nextRounds = [...trumpRounds, newRecord];
-    await persistUniversalRounds(activeGame, nextRounds);
+  const handlePickWon = (seatIdx: number, turnPos: number, val: number) => {
+    haptic(8);
+    const next = [...draftWon];
+    next[seatIdx] = val;
+    setDraftWon(next);
+    if (turnPos < 4) focusNextRow(turnPos + 1);
+  };
 
-    if (nextRounds.length >= 19) {
-      setScreen('gameover');
-      showToast('All 19 rounds complete! 🏆', 'success');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+  const handleSetRemainingToZero = () => {
+    haptic(10);
+    setDraftWon((prev) => prev.map((v) => (v === null ? 0 : v)));
+  };
+
+  const handleAutoFillLastWon = () => {
+    if (singleUnfilledWonSeat === null || remainingTricks < 0) return;
+    haptic(12);
+    setDraftWon((prev) => {
+      const next = [...prev];
+      next[singleUnfilledWonSeat] = remainingTricks;
+      return next;
+    });
+  };
+
+  const handleClearCurrentPhase = () => {
+    haptic(8);
+    if (phase === 'bid') {
+      setDraftBids([null, null, null, null, null]);
     } else {
-      const nextMeta = getRoundMeta(nextRounds.length, activeGame.first_player_idx, activeGame.initial_dir);
-      setTrumpPhase('bidding');
-      setTrumpActivePlayerIdx(nextMeta.starterIdx);
-      setTrumpBids([null, null, null, null, null]);
-      setTrumpWons([null, null, null, null, null]);
-      showToast(`Round ${currentTrumpMeta.roundNumber} saved!`, 'success');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      setDraftWon([null, null, null, null, null]);
     }
+    setFocusedTurnPos(0);
   };
 
-  const undoTrumpRound = async () => {
-    if (!activeGame || trumpRounds.length === 0) return;
-    const lastRoundNum = trumpRounds.length;
-    const popped = trumpRounds[trumpRounds.length - 1];
-    const nextRounds = trumpRounds.slice(0, -1);
+  const handleConfirmRound = async () => {
+    if (!activeGame || !currentMeta || isSubmitting) return;
+    if (!allBidsEntered || !allWonEntered || sumWon !== currentMeta.cards) return;
 
-    await persistUniversalRounds(activeGame, nextRounds);
-    const meta = getRoundMeta(nextRounds.length, activeGame.first_player_idx, activeGame.initial_dir);
-
-    setScreen('play');
-    setViewTab('play');
-    setTrumpPhase('scoring');
-    setTrumpActivePlayerIdx(meta.starterIdx);
-    setTrumpBids([...popped.bids]);
-    setTrumpWons([...popped.won]);
-    showToast(`Reopened Round ${lastRoundNum}`);
-  };
-
-  // --- RUMMY 240 Active Round Calculations ---
-  const rummyRounds = (activeGame?.rounds ?? []) as RummyRoundRecord[];
-  const rummyTotals = useMemo(() => {
-    if (!activeGame || activeGame.game_type !== 'rummy240') return [];
-    return computeRummyTotals(activeGame.players, rummyRounds);
-  }, [activeGame, rummyRounds]);
-
-  const rummyStatuses = useMemo(() => {
-    if (!activeGame || activeGame.game_type !== 'rummy240') return [];
-    return getRummyPlayerStatuses(activeGame.players, rummyRounds);
-  }, [activeGame, rummyRounds]);
-
-  const setRummyScoreQuick = (
-    pIdx: number,
-    val: number,
-    type: 'show' | 'drop' | 'middle' | 'full' | 'manual'
-  ) => {
-    const nextScores = [...rummyScores];
-    const nextTypes = [...rummyTypes];
-    nextScores[pIdx] = val;
-    nextTypes[pIdx] = type;
-    setRummyScores(nextScores);
-    setRummyTypes(nextTypes);
-  };
-
-  const confirmRummyDeal = async () => {
-    if (!activeGame || activeGame.game_type !== 'rummy240') return;
-
-    for (let i = 0; i < activeGame.players.length; i++) {
-      if (!rummyStatuses[i]?.isEliminated && rummyScores[i] === null) {
-        showToast(`Please enter score or drop for ${activeGame.players[i].name}`, 'error');
-        return;
-      }
-    }
-
-    const hasShow = rummyScores.some((v, idx) => !rummyStatuses[idx]?.isEliminated && v === 0);
-    if (!hasShow) {
-      showToast('At least one winner must have Show (0 pts) for the deal', 'error');
-      return;
-    }
-
-    const roundScores = activeGame.players.map((_, i) =>
-      rummyStatuses[i]?.isEliminated ? 0 : (rummyScores[i] ?? 0)
-    );
-    const roundTypes = activeGame.players.map((_, i) =>
-      rummyStatuses[i]?.isEliminated ? 'out' : (rummyTypes[i] ?? 'manual')
-    );
-
-    const record: RummyRoundRecord = {
-      dealNumber: rummyRounds.length + 1,
-      scores: roundScores,
-      types: roundTypes,
+    haptic(18);
+    setIsSubmitting(true);
+    const record: RoundRecord = {
+      roundNumber: currentMeta.roundNumber,
+      cards: currentMeta.cards,
+      bids: draftBids as number[],
+      won: draftWon as number[],
     };
-
-    const nextRounds = [...rummyRounds, record];
-    await persistUniversalRounds(activeGame, nextRounds);
-
-    if (isRummyGameCompleted(activeGame.players, nextRounds)) {
-      setScreen('gameover');
-      showToast('Rummy match complete! 🏆', 'success');
-    } else {
-      setRummyScores(new Array(activeGame.players.length).fill(null));
-      setRummyTypes(new Array(activeGame.players.length).fill('manual'));
-      showToast(`Deal ${record.dealNumber} saved!`, 'success');
-    }
+    resetRoundDrafts();
+    await persistRounds(activeGame, [...activeGame.rounds, record]);
+    setIsSubmitting(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const undoRummyDeal = async () => {
-    if (!activeGame || rummyRounds.length === 0) return;
-    const lastDealNum = rummyRounds.length;
-    const popped = rummyRounds[rummyRounds.length - 1];
-    const nextRounds = rummyRounds.slice(0, -1);
-
-    await persistUniversalRounds(activeGame, nextRounds);
-    setScreen('play');
-    setViewTab('play');
-    setRummyScores([...popped.scores]);
-    setRummyTypes([...popped.types]);
-    showToast(`Reopened Deal ${lastDealNum}`);
+  const handleUndoLastRound = async () => {
+    if (!activeGame || activeGame.rounds.length === 0 || isSubmitting) return;
+    haptic(14);
+    setIsSubmitting(true);
+    const nextRounds = activeGame.rounds.slice(0, -1);
+    resetRoundDrafts();
+    await persistRounds(activeGame, nextRounds);
+    setIsSubmitting(false);
+    showToast(`Undid Round ${activeGame.rounds.length}`);
   };
 
-  const copyRummySummary = () => {
-    if (!activeGame || activeGame.game_type !== 'rummy240') return;
-    const count = rummyRounds.length;
+  // --- Inline Round Editor ---
+
+  const openRoundEditor = (roundIdx: number) => {
+    if (!activeGame) return;
+    haptic(8);
+    const r = activeGame.rounds[roundIdx];
+    setEditingRoundIdx(roundIdx);
+    setEditBids([...r.bids]);
+    setEditWon([...r.won]);
+  };
+
+  const saveEditedRound = async () => {
+    if (!activeGame || editingRoundIdx === null || isSubmitting) return;
+    const cards = ROUND_CARDS[editingRoundIdx];
+    const totalWon = editWon.reduce((a, b) => a + b, 0);
+    if (totalWon !== cards) {
+      showToast(`Total tricks won must equal ${cards} (currently ${totalWon})`);
+      return;
+    }
+    setIsSubmitting(true);
+    const nextRounds = activeGame.rounds.map((r, idx) =>
+      idx === editingRoundIdx ? { ...r, bids: [...editBids], won: [...editWon] } : r
+    );
+    setEditingRoundIdx(null);
+    await persistRounds(activeGame, nextRounds);
+    setIsSubmitting(false);
+    showToast(`Updated Round ${editingRoundIdx + 1}`);
+  };
+
+  // --- WhatsApp Summary Copy ---
+
+  const copySummary = () => {
+    if (!activeGame) return;
+    const totals = computeTotals(activeGame.rounds);
+    const ranked = activeGame.players
+      .map((p, idx) => ({ name: p.name, score: totals[idx] }))
+      .sort((a, b) => b.score - a.score);
+
     const lines = [
-      `🎴 INDIAN RUMMY 240 — ${activeGame.status === 'completed' ? 'FINAL MATCH RESULTS' : `AFTER DEAL ${count}`} 🎴`,
-      `Target: ${RUMMY_MAX_POINTS} Points Knockout`,
-      '',
+      `🃏 *Trump Game Result (${activeGame.rounds.length}/19 Rounds)*`,
+      ...ranked.map((r, i) => `${i === 0 ? '🏆' : `${i + 1}.`} ${r.name}: ${formatSigned(r.score)}`),
     ];
-
-    rummyStatuses.forEach((s) => {
-      lines.push(`${s.isEliminated ? '❌' : '🥇'} ${s.player.name}: ${s.cumulativeScore} pts ${s.isEliminated ? '(Eliminated)' : '(Active)'} · ${s.dealsWon} Shows`);
-    });
-
     navigator.clipboard?.writeText(lines.join('\n'));
-    showToast('Rummy summary copied for WhatsApp!', 'success');
+    showToast('Summary copied for WhatsApp!');
   };
 
-  // Previews
-  const r1Preview = getRoundMeta(0, trumpStarterIndex, trumpInitialDirection);
-  const r11Preview = getRoundMeta(10, trumpStarterIndex, trumpInitialDirection);
-
-  const activeSavedTrump = games.find((g) => g.status === 'active' && g.game_type === 'trump');
-  const activeSavedRummy = games.find((g) => g.status === 'active' && g.game_type === 'rummy240');
+  // Setup preview meta
+  const r1Preview = getRoundMeta(0, firstPlayerIdx, initialDir);
+  const r11Preview = getRoundMeta(10, firstPlayerIdx, initialDir);
+  const activeSavedGame = games.find((g) => g.status === 'active');
 
   return (
     <div className="app-shell">
-      {/* Top Header Navigation */}
+      {/* Top Navigation */}
       <header className="topbar">
-        <div className="topbar-inner">
-          <div className="topbar-row">
-            <div className="topbar-badges">
-              <span className="pill-round" onClick={() => setScreen('hub')} style={{ cursor: 'pointer' }}>
-                🎴 Card Scorer Pro
-              </span>
-              {screen !== 'hub' && (
-                <span className={`pill-dir ${selectedGameType === 'trump' ? 'cw' : 'acw'}`}>
-                  {selectedGameType === 'trump' ? '🃏 Trump' : '🎴 Rummy 240'}
-                </span>
-              )}
-              {syncState === 'saving' && <span className="pill-round" style={{ background: '#f59e0b', color: '#1c1917' }}>Saving…</span>}
-              {syncState === 'saved' && <span className="pill-round" style={{ background: '#10b981', color: '#fff' }}>Saved ✓</span>}
-            </div>
+        <div className="brand-group">
+          <span className="brand">🃏 Trump</span>
+          {syncState === 'saving' && <span className="sync-pill saving">Saving…</span>}
+          {syncState === 'saved' && <span className="sync-pill">Saved ✓</span>}
+          {syncState === 'error' && pendingRetry ? (
+            <button className="sync-pill error" onClick={handleRetrySave}>
+              Retry Save ↻
+            </button>
+          ) : (
+            syncState === 'error' && <span className="sync-pill error">DB Error</span>
+          )}
+        </div>
 
-            <div className="topbar-actions">
-              <button
-                className="top-icon-btn"
-                onClick={() => setScreen('hub')}
-                title="Card Games Hub"
-              >
-                🏠
-              </button>
-              <button
-                className="top-icon-btn"
-                onClick={() => setScreen('history')}
-                title="Past Games & Results"
-              >
-                📜
-              </button>
-              {activeGame && screen === 'play' && (
-                <button
-                  className="top-icon-btn"
-                  onClick={() => setShowSettings(true)}
-                  title="Options"
-                >
-                  ⚙
-                </button>
-              )}
-            </div>
-          </div>
+        <div className="nav-actions">
+          {view === 'play' && (
+            <button
+              className={`btn btn-sm ${keepAwake ? 'btn-amber' : ''}`}
+              onClick={toggleWakeLock}
+              title="Keep screen awake"
+            >
+              {keepAwake ? '☀️ Awake' : '🌙'}
+            </button>
+          )}
+          <button
+            className={`btn btn-sm ${view === 'setup' ? 'btn-blue' : ''}`}
+            onClick={() => setView('setup')}
+          >
+            + New
+          </button>
+          {activeGame && (
+            <button
+              className={`btn btn-sm ${view === 'play' ? 'btn-blue' : ''}`}
+              onClick={() => setView('play')}
+            >
+              Play ({activeGame.rounds.length}/19)
+            </button>
+          )}
+          <button
+            className={`btn btn-sm ${view === 'history' ? 'btn-blue' : ''}`}
+            onClick={() => setView('history')}
+          >
+            History ({games.length})
+          </button>
         </div>
       </header>
 
-      {/* =========================================================================
-         SCREEN 1: CLEAN INITIAL CARD GAME HUB (Only the 2 Games)
-         ========================================================================= */}
-      {screen === 'hub' && (
-        <div className="setup-bg">
-          <div className="setup-wrap">
-            <div className="brand-header">
-              <div className="brand-badge">♠ ♥ Authentic Card Game Scorer ♦ ♣</div>
-              <h1 className="brand-title">Select Card Game</h1>
-              <p className="brand-sub">Pick a card game to start scoring or resume a saved match</p>
-            </div>
-
-            {/* Resume Active Match Banners */}
-            {activeSavedTrump && (
-              <div className="resume-banner">
-                <div className="resume-banner-text">
-                  <div className="resume-banner-title">Saved Trump Game in Progress</div>
-                  <div className="resume-banner-sub">
-                    {activeSavedTrump.players.map((p) => p.name).join(', ')} · Round {activeSavedTrump.rounds.length + 1}/19
-                  </div>
-                </div>
-                <button className="btn-resume" onClick={() => resumeGame(activeSavedTrump)}>
-                  Resume Trump →
-                </button>
-              </div>
-            )}
-
-            {activeSavedRummy && (
-              <div className="resume-banner" style={{ background: 'linear-gradient(135deg, #ede9fe, #ddd6fe)', borderColor: '#7c3aed' }}>
-                <div className="resume-banner-text">
-                  <div className="resume-banner-title" style={{ color: '#4c1d95' }}>Saved Rummy 240 in Progress</div>
-                  <div className="resume-banner-sub" style={{ color: '#6d28d9' }}>
-                    {activeSavedRummy.players.map((p) => p.name).join(', ')} · Deal {activeSavedRummy.rounds.length + 1}
-                  </div>
-                </div>
-                <button className="btn-resume" style={{ background: '#5b21b6' }} onClick={() => resumeGame(activeSavedRummy)}>
-                  Resume Rummy →
-                </button>
-              </div>
-            )}
-
-            {/* The 2 Primary Card Games */}
-            <div className="hub-grid" style={{ marginBottom: 18 }}>
-              <div
-                className="hub-card"
-                style={{ padding: 22, minHeight: 180 }}
-                onClick={() => chooseGame('trump')}
-              >
-                <div>
-                  <div className="hub-icon" style={{ fontSize: 36, marginBottom: 6 }}>🃏</div>
-                  <h3 className="hub-title" style={{ fontSize: 20 }}>Trump (Judgement)</h3>
-                  <p className="hub-desc" style={{ marginTop: 6, fontSize: 13 }}>
-                    19 rounds (10 → 1 → 10), exact bidding & tricks, serving order and clockwise rotation reversal.
-                  </p>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12 }}>
-                  <span className="hub-meta">5 Players · 19 Rounds</span>
-                  <span style={{ fontWeight: 800, color: 'var(--felt-700)', fontSize: 13 }}>Start →</span>
-                </div>
-              </div>
-
-              <div
-                className="hub-card"
-                style={{ padding: 22, minHeight: 180 }}
-                onClick={() => chooseGame('rummy240')}
-              >
-                <div>
-                  <div className="hub-icon" style={{ fontSize: 36, marginBottom: 6 }}>🎴</div>
-                  <h3 className="hub-title" style={{ fontSize: 20 }}>Indian Rummy 240</h3>
-                  <p className="hub-desc" style={{ marginTop: 6, fontSize: 13 }}>
-                    240 Points knockout pool. 1-tap 0 (Show), 20 (1st Drop), 40 (Mid Drop), 80 (Full Count) scoring.
-                  </p>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12 }}>
-                  <span className="hub-meta">2–9 Players · 240 Knockout</span>
-                  <span style={{ fontWeight: 800, color: 'var(--felt-700)', fontSize: 13 }}>Start →</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Bottom Utility Links */}
-            <div style={{ display: 'flex', gap: 10 }}>
-              <button
-                className="btn-ghost-light"
-                style={{ flex: 1 }}
-                onClick={() => setScreen('history')}
-              >
-                📜 Past Matches ({games.length})
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* =========================================================================
-         SCREEN 2: DEDICATED GAME SETUP SCREEN (Only for the chosen game)
-         ========================================================================= */}
-      {screen === 'setup' && (
-        <div className="setup-bg">
-          <div className="setup-wrap">
-            <button
-              className="btn-ghost-light"
-              style={{ width: 'auto', padding: '6px 14px', marginBottom: 14 }}
-              onClick={() => setScreen('hub')}
-            >
-              ← Back to Card Games
-            </button>
-
-            <div className="brand-header">
-              <div className="brand-badge">
-                {selectedGameType === 'trump' ? '🃏 Trump (Judgement)' : '🎴 Indian Rummy 240'}
-              </div>
-              <h1 className="brand-title">
-                {selectedGameType === 'trump' ? 'Setup Trump Match' : 'Setup Rummy 240 Match'}
-              </h1>
-              <p className="brand-sub">
-                {selectedGameType === 'trump'
-                  ? '5 Players in seating order · 19 Rounds'
-                  : `Up to 9 Players (${rummySeats.length} Selected) · 240 Pts Knockout`}
-              </p>
-            </div>
-
-            <div className="setup-card">
-              {/* Seating Order */}
-              <div>
-                <div className="section-head">
-                  <h2 className="section-title">
-                    {selectedGameType === 'trump' ? 'Players (5 Seats)' : `Players (${rummySeats.length} Seats)`}
-                  </h2>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    {selectedGameType === 'rummy240' && (
-                      <button className="section-hint" onClick={addRummySeat} disabled={rummySeats.length >= 9}>
-                        + Add Seat ({rummySeats.length}/9)
-                      </button>
-                    )}
-                    <button className="section-hint" onClick={() => setManageRoster((v) => !v)}>
-                      {manageRoster ? 'Done' : 'Manage Roster'}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="seat-list">
-                  {currentSeats.map((name, idx) => (
-                    <div key={idx} className="seat-row">
-                      <div className="seat-num">{idx + 1}</div>
-                      <input
-                        type="text"
-                        className="seat-input"
-                        maxLength={18}
-                        value={name}
-                        placeholder={`Player ${idx + 1}`}
-                        onChange={(e) => {
-                          const next = [...currentSeats];
-                          next[idx] = e.target.value;
-                          setCurrentSeats(next);
-                        }}
-                      />
-                      <div className="reorder-btns">
-                        <button
-                          className="btn-icon-sm"
-                          disabled={idx === 0}
-                          onClick={() => moveSeat(idx, -1)}
-                          title="Move Up"
-                        >
-                          ▲
-                        </button>
-                        <button
-                          className="btn-icon-sm"
-                          disabled={idx === currentSeats.length - 1}
-                          onClick={() => moveSeat(idx, 1)}
-                          title="Move Down"
-                        >
-                          ▼
-                        </button>
-                        {selectedGameType === 'rummy240' && rummySeats.length > 2 && (
-                          <button
-                            className="btn-icon-sm"
-                            style={{ color: 'var(--rose-600)' }}
-                            onClick={() => removeRummySeat(idx)}
-                            title="Remove Seat"
-                          >
-                            ✕
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Saved Player Roster Chips */}
-                {roster.length > 0 && (
-                  <div style={{ marginTop: 10 }}>
-                    <div style={{ fontSize: 11, fontWeight: 800, color: 'var(--ink-500)', textTransform: 'uppercase' }}>
-                      Tap Saved Player to Fill Empty Seat ({roster.length}):
-                    </div>
-                    <div className="roster-grid">
-                      {roster.map((player) => {
-                        const seatIdx = currentSeats.indexOf(player.name);
-                        const isSelected = seatIdx !== -1;
-                        return (
-                          <div
-                            key={player.id}
-                            className={`roster-chip ${isSelected ? 'selected' : ''}`}
-                            onClick={() => !manageRoster && toggleRosterPlayer(player)}
-                          >
-                            {isSelected && <span className="chip-seat">#{seatIdx + 1}</span>}
-                            <span>{player.name}</span>
-                            {player.gamesPlayed > 0 && (
-                              <span className="chip-meta">{player.wins}W/{player.gamesPlayed}G</span>
-                            )}
-                            {manageRoster && (
-                              <button
-                                className="chip-del"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleDeletePlayer(player);
-                                }}
-                              >
-                                ✕
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {/* Add new player */}
-                <form className="add-player-row" onSubmit={handleAddPlayer}>
-                  <input
-                    type="text"
-                    className="seat-input"
-                    style={{ background: 'var(--bg-subtle)', borderRadius: 10, padding: '7px 10px', fontSize: 13, border: '1px solid var(--border-soft)' }}
-                    placeholder="+ Add friend to permanent database roster…"
-                    value={newPlayerName}
-                    onChange={(e) => setNewPlayerName(e.target.value)}
-                    maxLength={32}
-                  />
-                  <button className="btn-icon-sm" style={{ width: 'auto', padding: '0 12px', fontSize: 13 }} type="submit" disabled={!newPlayerName.trim()}>
-                    Add
-                  </button>
-                </form>
-              </div>
-
-              {/* Trump-specific controls */}
-              {selectedGameType === 'trump' && (
-                <>
-                  <div>
-                    <div className="section-head">
-                      <h2 className="section-title">Who Goes 1st in Round 1?</h2>
-                    </div>
-                    <div className="pill-grid-5">
-                      {trumpSeats.map((name, idx) => (
-                        <button
-                          key={idx}
-                          className={`starter-pill ${trumpStarterIndex === idx ? 'active' : ''}`}
-                          onClick={() => setTrumpStarterIndex(idx)}
-                        >
-                          <span className="truncate">{name || `P${idx + 1}`}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="section-head">
-                      <h2 className="section-title">Initial Rotation Direction</h2>
-                    </div>
-                    <div className="segmented-2">
-                      <button
-                        className={`seg-btn ${trumpInitialDirection === 'CW' ? 'active-cw' : ''}`}
-                        onClick={() => setTrumpInitialDirection('CW')}
-                      >
-                        <span>↻ Clockwise</span>
-                        <span className="seg-sub">Flips to ↺ ACW after R10</span>
-                      </button>
-                      <button
-                        className={`seg-btn ${trumpInitialDirection === 'ACW' ? 'active-acw' : ''}`}
-                        onClick={() => setTrumpInitialDirection('ACW')}
-                      >
-                        <span>↺ Anti-Clockwise</span>
-                        <span className="seg-sub">Flips to ↻ CW after R10</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="preview-card">
-                    <div className="section-head" style={{ marginBottom: 6 }}>
-                      <h2 className="section-title">Round 1 Preview (10 Cards)</h2>
-                      <span style={{ fontSize: 11, fontWeight: 800, color: 'var(--ink-500)' }}>
-                        {r1Preview.activeDir === 'CW' ? '↻ Clockwise' : '↺ Anti-Clockwise'}
-                      </span>
-                    </div>
-                    <div className="preview-grid">
-                      <div className="preview-role server">
-                        <div className="preview-role-label">🃏 Serving</div>
-                        <div className="preview-role-name truncate">{trumpSeats[r1Preview.serverIdx]}</div>
-                      </div>
-                      <div className="preview-role first">
-                        <div className="preview-role-label">▶ 1st Player</div>
-                        <div className="preview-role-name truncate">{trumpSeats[r1Preview.starterIdx]}</div>
-                      </div>
-                    </div>
-                    <div className="order-chain">
-                      {r1Preview.turnOrder.map((p) => trumpSeats[p]).join(' → ')}
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {/* Rummy 240 controls */}
-              {selectedGameType === 'rummy240' && (
-                <>
-                  <div>
-                    <div className="section-head">
-                      <h2 className="section-title">Who Deals 1st Hand?</h2>
-                    </div>
-                    <div className="pill-grid-5">
-                      {rummySeats.map((name, idx) => (
-                        <button
-                          key={idx}
-                          className={`starter-pill ${rummyDealerIndex === idx ? 'active' : ''}`}
-                          onClick={() => setRummyDealerIndex(idx)}
-                        >
-                          <span className="truncate">🃏 {name || `P${idx + 1}`}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="preview-card">
-                    <div className="section-head" style={{ marginBottom: 6 }}>
-                      <h2 className="section-title">Rummy 240 Scoring Reference</h2>
-                    </div>
-                    <div style={{ fontSize: 12, lineHeight: 1.5, color: 'var(--ink-700)' }}>
-                      • <strong>Knockout:</strong> 240 Points. Reaching or exceeding 240 eliminates the player.<br />
-                      • <strong>Winner:</strong> 0 penalty points (Show).<br />
-                      • <strong>1st Drop:</strong> 20 points · <strong>Mid Drop:</strong> 40 points · <strong>Full Count:</strong> 80 points.<br />
-                      • <strong>Play:</strong> Supports 2 up to 9 players with automatic survivor tracking!
-                    </div>
-                  </div>
-                </>
-              )}
-
-              <button className="btn-primary-lg" onClick={handleStartGame}>
-                Start {selectedGameType === 'trump' ? 'Trump Match' : 'Rummy 240 Match'} →
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* =========================================================================
-         SCREEN 3A: ACTIVE TRUMP SCORER
-         ========================================================================= */}
-      {screen === 'play' && activeGame && activeGame.game_type === 'trump' && currentTrumpMeta && (
+      {/* ==================== SETUP VIEW ==================== */}
+      {view === 'setup' && (
         <>
-          <div className="tab-bar">
-            <div className="tab-bar-inner">
-              <button
-                className={`tab-btn ${viewTab === 'play' ? 'active' : ''}`}
-                onClick={() => setViewTab('play')}
-              >
-                🎴 Play Round
-              </button>
-              <button
-                className={`tab-btn ${viewTab === 'sheet' ? 'active' : ''}`}
-                onClick={() => setViewTab('sheet')}
-              >
-                📓 Score Sheet ({trumpRounds.length}/19)
-              </button>
+          {activeSavedGame && activeSavedGame.id !== activeGame?.id && (
+            <div className="card" style={{ borderColor: 'var(--amber)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <div>
+                  <strong>Resume unfinished game?</strong>
+                  <div className="muted">
+                    {activeSavedGame.players.map((p) => p.name).join(', ')} • Round {activeSavedGame.rounds.length}/19
+                  </div>
+                </div>
+                <button className="btn btn-primary btn-sm" onClick={() => openGame(activeSavedGame)}>
+                  Resume →
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
-          <main className="workspace">
-            <section className={`pane-play ${viewTab === 'play' ? '' : 'mobile-hidden'}`}>
-              <div className="progress-strip" style={{ marginBottom: 10 }}>
-                {ROUND_CARDS.map((cnt, idx) => {
-                  let cls = '';
-                  if (idx === trumpRounds.length) cls = 'current';
-                  else if (idx < trumpRounds.length) cls = idx >= 10 ? 'done-2' : 'done-1';
+          {/* Step 1: Seats & Tap-to-Select Roster */}
+          <section className="card">
+            <div className="card-title">
+              <span>1. Tap 5 Players in Seating Order</span>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {games.length > 0 && (
+                  <button className="btn btn-sm btn-amber" onClick={applyLastFivePlayers}>
+                    ⚡ Same 5 as Last
+                  </button>
+                )}
+                <button
+                  className="btn btn-sm"
+                  onClick={() => setSeats([null, null, null, null, null])}
+                >
+                  Clear
+                </button>
+                <button
+                  className={`btn btn-sm ${manageRoster ? 'btn-danger' : ''}`}
+                  onClick={() => setManageRoster((v) => !v)}
+                >
+                  {manageRoster ? 'Done' : 'Edit Roster'}
+                </button>
+              </div>
+            </div>
+
+            {/* Compact 5 Seat Slots */}
+            <div className="seats-strip">
+              {seats.map((seat, idx) => (
+                <div key={idx} className={`seat-card ${seat ? 'filled' : ''}`}>
+                  <div className="seat-top">
+                    <span>Seat {idx + 1}</span>
+                    {seat && (
+                      <div className="seat-controls">
+                        <button
+                          className="icon-btn"
+                          disabled={idx === 0}
+                          onClick={() => swapSeats(idx, idx - 1)}
+                          title="Move left"
+                        >
+                          ◀
+                        </button>
+                        <button
+                          className="icon-btn"
+                          disabled={idx === 4}
+                          onClick={() => swapSeats(idx, idx + 1)}
+                          title="Move right"
+                        >
+                          ▶
+                        </button>
+                        <button
+                          className="icon-btn"
+                          onClick={() => {
+                            const next = [...seats];
+                            next[idx] = null;
+                            setSeats(next);
+                          }}
+                          title="Remove"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <div className="seat-name">
+                    {seat ? seat.name : <span className="muted">Tap below…</span>}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Saved Player Database Chips */}
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                marginBottom: 8,
+              }}
+            >
+              <span style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--muted)' }}>
+                SAVED ROSTER ({roster.length}) — TAP TO SEAT
+              </span>
+              {roster.length > 8 && (
+                <input
+                  className="text-input"
+                  style={{ maxWidth: 160, padding: '6px 10px', fontSize: '0.8rem' }}
+                  placeholder="Filter players…"
+                  value={rosterFilter}
+                  onChange={(e) => setRosterFilter(e.target.value)}
+                />
+              )}
+            </div>
+
+            {loading ? (
+              <p className="muted">Loading players from database…</p>
+            ) : filteredRoster.length === 0 ? (
+              <p className="muted">
+                {roster.length === 0
+                  ? 'No saved players yet. Add your friends once below, then tap to select anytime.'
+                  : 'No matching players.'}
+              </p>
+            ) : (
+              <div className="roster-grid">
+                {filteredRoster.map((player) => {
+                  const seatIndex = seats.findIndex((s) => s?.id === player.id);
+                  const isSelected = seatIndex !== -1;
                   return (
-                    <div key={idx} className={`prog-step ${cls} tabular`}>
-                      {cnt}
+                    <div
+                      key={player.id}
+                      className={`roster-chip ${isSelected ? 'selected' : ''}`}
+                      onClick={() => !manageRoster && toggleRosterPlayer(player)}
+                      style={{ cursor: manageRoster ? 'default' : 'pointer' }}
+                    >
+                      {isSelected && <span className="chip-badge">#{seatIndex + 1}</span>}
+                      <span>{player.name}</span>
+                      {player.gamesPlayed > 0 && (
+                        <span className="chip-meta">
+                          {player.wins}W/{player.gamesPlayed}G
+                        </span>
+                      )}
+                      {manageRoster && (
+                        <button
+                          className="chip-del"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeletePlayer(player);
+                          }}
+                        >
+                          ✕
+                        </button>
+                      )}
                     </div>
                   );
                 })}
               </div>
+            )}
 
-              <div className="role-strip">
-                <div className="role-box server">
-                  <span className="role-icon">🃏</span>
-                  <div className="role-meta">
-                    <div className="role-kicker">Serving</div>
-                    <div className="role-name truncate">{activeGame.players[currentTrumpMeta.serverIdx].name}</div>
+            {/* Add New Player to DB */}
+            <form className="add-player-row" onSubmit={handleAddPlayer}>
+              <input
+                className="text-input"
+                type="text"
+                placeholder="Add new player name to database…"
+                value={newPlayerName}
+                onChange={(e) => setNewPlayerName(e.target.value)}
+                maxLength={32}
+              />
+              <button className="btn btn-primary" type="submit" disabled={!newPlayerName.trim() || isSubmitting}>
+                + Add
+              </button>
+            </form>
+          </section>
+
+          {/* Step 2: Round 1 Starter & Initial Direction */}
+          <section className="card">
+            <div className="card-title">2. Round 1 Starter & Direction</div>
+
+            <div style={{ marginBottom: 12 }}>
+              <div className="muted" style={{ marginBottom: 6 }}>
+                Who plays 1st in Round 1?
+              </div>
+              <div className="pill-row">
+                {seats.map((seat, idx) => (
+                  <button
+                    key={idx}
+                    className={`pill-btn ${firstPlayerIdx === idx ? 'active' : ''}`}
+                    onClick={() => {
+                      haptic(8);
+                      setFirstPlayerIdx(idx);
+                    }}
+                  >
+                    {seat ? seat.name : `Seat ${idx + 1}`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ marginBottom: 14 }}>
+              <div className="muted" style={{ marginBottom: 6 }}>
+                Initial Direction (reverses automatically after 1-card Round 10)
+              </div>
+              <div className="pill-row">
+                <button
+                  className={`pill-btn ${initialDir === 'CW' ? 'active' : ''}`}
+                  onClick={() => {
+                    haptic(8);
+                    setInitialDir('CW');
+                  }}
+                >
+                  ↻ Clockwise → Anti-Clockwise
+                </button>
+                <button
+                  className={`pill-btn ${initialDir === 'ACW' ? 'active' : ''}`}
+                  onClick={() => {
+                    haptic(8);
+                    setInitialDir('ACW');
+                  }}
+                >
+                  ↺ Anti-Clockwise → Clockwise
+                </button>
+              </div>
+            </div>
+
+            <div className="preview-box" style={{ marginBottom: 14 }}>
+              <div>
+                <strong>Round 1 (10 cards • {r1Preview.activeDir === 'CW' ? '↻ CW' : '↺ ACW'}):</strong>{' '}
+                🃏 Serving: <strong>{seats[r1Preview.serverIdx]?.name ?? `Seat ${r1Preview.serverIdx + 1}`}</strong>
+                {' • '}▶ 1st: <strong>{seats[r1Preview.starterIdx]?.name ?? `Seat ${r1Preview.starterIdx + 1}`}</strong>
+              </div>
+              <div className="muted">
+                Order: {r1Preview.turnOrder.map((i) => seats[i]?.name ?? `S${i + 1}`).join(' → ')}
+              </div>
+              <div style={{ borderTop: '1px solid var(--border)', paddingTop: 6 }}>
+                <strong>Round 11 Reversal (2 cards • {r11Preview.activeDir === 'CW' ? '↻ CW' : '↺ ACW'}):</strong>{' '}
+                🃏 Serving: <strong>{seats[r11Preview.serverIdx]?.name ?? `Seat ${r11Preview.serverIdx + 1}`}</strong>
+                {' • '}▶ 1st: <strong>{seats[r11Preview.starterIdx]?.name ?? `Seat ${r11Preview.starterIdx + 1}`}</strong>
+              </div>
+            </div>
+
+            <button
+              className="btn btn-primary"
+              style={{ width: '100%', padding: '14px', fontSize: '1rem' }}
+              disabled={!allFiveSeated || isSubmitting}
+              onClick={handleStartGame}
+            >
+              {isSubmitting
+                ? 'Starting…'
+                : allFiveSeated
+                ? 'Start 19-Round Game →'
+                : `Select ${seats.filter((s) => !s).length} more player(s)`}
+            </button>
+          </section>
+        </>
+      )}
+
+      {/* ==================== PLAY VIEW ==================== */}
+      {view === 'play' && activeGame && (
+        <>
+          {/* Live Always-Visible 5-Player Standings Strip */}
+          <div className="live-strip">
+            {activeGame.players.map((p, idx) => {
+              const score = liveTotals[idx];
+              const isLeader = activeGame.rounds.length > 0 && score === topLiveScore;
+              const isServing = currentMeta?.serverIdx === idx;
+              const isStarter = currentMeta?.starterIdx === idx;
+              return (
+                <div key={p.id} className={`live-player-pill ${isLeader ? 'leader' : ''}`}>
+                  <div className="live-player-name">
+                    {isLeader ? '👑 ' : ''}
+                    {p.name}
+                  </div>
+                  <div className={`live-player-score ${score > 0 ? 'pos' : score < 0 ? 'neg' : ''}`}>
+                    {formatSigned(score)}
+                  </div>
+                  <div className="live-player-role">
+                    {isServing && <span style={{ color: '#fcd34d' }}>🃏 SERVE</span>}
+                    {isStarter && <span style={{ color: '#6ee7b7' }}>▶ 1ST</span>}
                   </div>
                 </div>
-                <div className="role-box first">
-                  <span className="role-icon">▶</span>
-                  <div className="role-meta">
-                    <div className="role-kicker">1st Player</div>
-                    <div className="role-name truncate">{activeGame.players[currentTrumpMeta.starterIdx].name}</div>
+              );
+            })}
+          </div>
+
+          {/* 19-Round Progress Bar with Round 10/11 Reversal Marker */}
+          <div className="progress-track" title={`Completed ${activeGame.rounds.length} of 19 rounds`}>
+            <div
+              className="progress-fill"
+              style={{ width: `${(activeGame.rounds.length / 19) * 100}%` }}
+            />
+            <div className="progress-mid-mark" title="Rotation Reverses after Round 10" />
+          </div>
+
+          {/* Mobile View Switcher (Hidden on Desktop >= 920px) */}
+          <div className="mobile-tabs">
+            <button
+              className={`mobile-tab-btn ${mobileTab === 'scorer' ? 'active' : ''}`}
+              onClick={() => setMobileTab('scorer')}
+            >
+              {isCompleted
+                ? '🏆 Result'
+                : `🎯 Round ${currentMeta?.roundNumber} (${currentMeta?.cards}c)`}
+            </button>
+            <button
+              className={`mobile-tab-btn ${mobileTab === 'sheet' ? 'active' : ''}`}
+              onClick={() => setMobileTab('sheet')}
+            >
+              📓 Score Sheet ({activeGame.rounds.length}/19)
+            </button>
+          </div>
+
+          <div className="play-layout">
+            {/* Left Column: Active Round Scorer OR Podium */}
+            <div className={mobileTab === 'sheet' ? 'mobile-hidden' : ''}>
+              {!isCompleted && currentMeta ? (
+                <section className="card">
+                  <div className="card-title">
+                    <span>
+                      Round {currentMeta.roundNumber}/19 •{' '}
+                      <span style={{ color: '#6ee7b7' }}>
+                        {currentMeta.cards} {currentMeta.cards === 1 ? 'Card' : 'Cards'}
+                      </span>
+                    </span>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button className="btn btn-sm" onClick={() => setShowSchedule(true)}>
+                        📅 Schedule
+                      </button>
+                      <button
+                        className="btn btn-sm btn-danger"
+                        disabled={activeGame.rounds.length === 0 || isSubmitting}
+                        onClick={handleUndoLastRound}
+                      >
+                        ↩ Undo
+                      </button>
+                    </div>
                   </div>
-                </div>
-              </div>
 
-              <div className="phase-stepper">
-                <div className={`phase-step ${trumpPhase === 'bidding' ? 'active' : 'done'}`}>
-                  {trumpPhase === 'bidding' ? '1. Bidding (Calls)' : '✓ 1. Bids Confirmed'}
-                </div>
-                <div className={`phase-step ${trumpPhase === 'scoring' ? 'active' : ''}`}>
-                  2. Tricks Won
-                </div>
-              </div>
+                  {currentMeta.roundNumber === 11 && (
+                    <div className="reversal-banner">
+                      🔄 Rotation Reversed! Now playing{' '}
+                      {currentMeta.activeDir === 'CW' ? '↻ Clockwise' : '↺ Anti-Clockwise'}.
+                    </div>
+                  )}
 
-              <div className="player-cards">
-                {currentTrumpMeta.turnOrder.map((pIdx, pos) => {
-                  const player = activeGame.players[pIdx];
-                  const isFirst = pos === 0;
-                  const isServer = pos === 4;
-                  const isActive = trumpActivePlayerIdx === pIdx;
-                  const bidVal = trumpBids[pIdx];
-                  const wonVal = trumpWons[pIdx];
-                  const circleCls = isFirst ? 'first' : isServer ? 'server' : isActive ? 'active-num' : '';
+                  <div className="role-banner">
+                    <span className="badge badge-amber">
+                      🃏 Serving: {activeGame.players[currentMeta.serverIdx].name}
+                    </span>
+                    <span className="badge badge-green">
+                      ▶ 1st: {activeGame.players[currentMeta.starterIdx].name}
+                    </span>
+                    <span className="badge badge-blue">
+                      {currentMeta.activeDir === 'CW' ? '↻ CW' : '↺ ACW'}
+                    </span>
+                  </div>
 
-                  const nums = Array.from({ length: currentTrumpMeta.cards + 1 }, (_, n) => n);
-                  const gridClass = currentTrumpMeta.cards <= 3 ? 'cols-4' : currentTrumpMeta.cards <= 4 ? 'cols-5' : '';
+                  {/* Phase Switcher */}
+                  <div className="phase-switch">
+                    <button
+                      className={`phase-btn ${phase === 'bid' ? 'active' : ''} ${
+                        allBidsEntered && phase !== 'bid' ? 'done' : ''
+                      }`}
+                      onClick={() => setPhase('bid')}
+                    >
+                      1. Calls {allBidsEntered ? `✓ (${sumBids})` : `(${bidsEnteredCount}/5)`}
+                    </button>
+                    <button
+                      className={`phase-btn ${phase === 'won' ? 'active' : ''}`}
+                      disabled={!allBidsEntered}
+                      onClick={() => {
+                        setPhase('won');
+                        setFocusedTurnPos(0);
+                      }}
+                    >
+                      2. Won ({sumWon}/{currentMeta.cards})
+                    </button>
+                  </div>
 
-                  return (
-                    <div key={player.id} className={`player-card ${isActive ? 'active' : ''}`}>
-                      <button className="player-card-header" onClick={() => setTrumpActivePlayerIdx(pIdx)}>
-                        <div className="player-left">
-                          <div className={`turn-circle ${circleCls}`}>{pos + 1}</div>
-                          <div className="player-info">
-                            <div className="player-name-row">
-                              <span className="player-name">{player.name}</span>
-                              {isFirst && <span className="badge-role badge-first">▶ 1st</span>}
-                              {isServer && <span className="badge-role badge-server">🃏 Serving</span>}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="player-right">
-                          {trumpPhase === 'bidding' ? (
-                            <div className={`val-box tabular ${bidVal !== null ? 'filled-bid' : isActive ? 'empty-active' : 'empty'}`}>
-                              {bidVal !== null ? bidVal : '—'}
-                            </div>
-                          ) : (
-                            <>
-                              {wonVal !== null && (
-                                <span className={`preview-pill ${scoreEntry(bidVal ?? 0, wonVal).status}`}>
-                                  {scoreEntry(bidVal ?? 0, wonVal).notation} ({formatSigned(scoreEntry(bidVal ?? 0, wonVal).delta)})
-                                </span>
-                              )}
-                              <span className="bid-chip tabular">Bid: {bidVal}</span>
-                              <div className={`val-box tabular ${wonVal !== null ? 'filled-won' : isActive ? 'empty-active' : 'empty'}`}>
-                                {wonVal !== null ? wonVal : '—'}
-                              </div>
-                            </>
+                  {/* Quick Status & Helper Bar */}
+                  <div className="quick-bar">
+                    {phase === 'bid' ? (
+                      <>
+                        <span>
+                          Total Called: <strong>{sumBids}</strong> / {currentMeta.cards} cards
+                        </span>
+                        {bidsEnteredCount > 0 && (
+                          <button className="btn btn-sm btn-ghost" onClick={handleClearCurrentPhase}>
+                            Clear Calls
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <span>
+                          Left to assign:{' '}
+                          <strong
+                            style={{
+                              color: remainingTricks === 0 ? 'var(--accent)' : 'var(--amber)',
+                            }}
+                          >
+                            {remainingTricks}
+                          </strong>
+                        </span>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          {singleUnfilledWonSeat !== null && remainingTricks >= 0 && (
+                            <button className="btn btn-sm btn-amber" onClick={handleAutoFillLastWon}>
+                              ⚡ Fill {activeGame.players[singleUnfilledWonSeat].name} = {remainingTricks}
+                            </button>
+                          )}
+                          {remainingTricks === 0 && !allWonEntered && singleUnfilledWonSeat === null && (
+                            <button className="btn btn-sm btn-primary" onClick={handleSetRemainingToZero}>
+                              Set rest to 0
+                            </button>
+                          )}
+                          {wonEnteredCount > 0 && (
+                            <button className="btn btn-sm btn-ghost" onClick={handleClearCurrentPhase}>
+                              Reset
+                            </button>
                           )}
                         </div>
-                      </button>
+                      </>
+                    )}
+                  </div>
 
-                      {isActive && (
-                        <div className="tap-drawer">
-                          <div className="tap-drawer-head">
-                            <span className="tap-prompt">
-                              {trumpPhase === 'bidding'
-                                ? `Tap Bid for ${player.name} (0–${currentTrumpMeta.cards})`
-                                : `Tap Tricks Won (${player.name})`}
+                  {/* Phase 1: Bidding */}
+                  {phase === 'bid' &&
+                    currentMeta.turnOrder.map((seatIdx, turnPos) => {
+                      const player = activeGame.players[seatIdx];
+                      const val = draftBids[seatIdx];
+                      return (
+                        <div
+                          key={seatIdx}
+                          ref={(el) => {
+                            rowRefs.current[turnPos] = el;
+                          }}
+                          className={`turn-row ${val !== null ? 'entered' : ''} ${
+                            focusedTurnPos === turnPos ? 'active-focus' : ''
+                          }`}
+                          onClick={() => setFocusedTurnPos(turnPos)}
+                        >
+                          <div className="turn-row-head">
+                            <div className="turn-name">
+                              <span className="turn-index">{turnPos + 1}</span>
+                              <span>{player.name}</span>
+                              {seatIdx === currentMeta.starterIdx && (
+                                <span className="badge badge-green">1st</span>
+                              )}
+                              {seatIdx === currentMeta.serverIdx && (
+                                <span className="badge badge-amber">Serving</span>
+                              )}
+                            </div>
+                            <span className="muted">
+                              Call:{' '}
+                              <strong style={{ color: val !== null ? '#6ee7b7' : undefined }}>
+                                {val === null ? '—' : val}
+                              </strong>
                             </span>
                           </div>
-
-                          <div className={`num-grid ${gridClass}`}>
-                            {nums.map((n) => (
+                          <div
+                            className={`num-grid ${currentMeta.cards <= 5 ? 'compact-cols' : ''}`}
+                          >
+                            {Array.from({ length: currentMeta.cards + 1 }, (_, n) => (
                               <button
                                 key={n}
-                                className={`num-btn tabular ${trumpPhase === 'bidding' ? (bidVal === n ? 'selected-bid' : '') : (wonVal === n ? 'selected-won' : '')}`}
-                                onClick={() => {
-                                  if (trumpPhase === 'bidding') {
-                                    const next = [...trumpBids];
-                                    next[pIdx] = n;
-                                    setTrumpBids(next);
-                                  } else {
-                                    const next = [...trumpWons];
-                                    next[pIdx] = n;
-                                    setTrumpWons(next);
-                                  }
+                                className={`num-btn ${val === n ? 'selected' : ''}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handlePickBid(seatIdx, turnPos, n);
                                 }}
                               >
                                 {n}
@@ -1160,247 +1019,209 @@ export default function CardGameScorerApp() {
                             ))}
                           </div>
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+                      );
+                    })}
 
-              <div className="sticky-footer">
-                <div className="sticky-footer-inner">
-                  {trumpPhase === 'bidding' ? (
-                    <>
-                      <div className="footer-status tabular">Total Calls: {totalTrumpBids} / {currentTrumpMeta.cards}</div>
-                      <button
-                        className="btn-confirm-footer"
-                        disabled={!allTrumpBidsDone}
-                        onClick={() => {
-                          setTrumpPhase('scoring');
-                          setTrumpActivePlayerIdx(currentTrumpMeta.starterIdx);
-                        }}
-                      >
-                        {allTrumpBidsDone ? 'Lock Calls & Score Tricks →' : 'Tap Bids for All 5'}
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button className="btn-secondary-md" onClick={() => setTrumpPhase('bidding')}>
-                        ← Bids
-                      </button>
-                      <div className={`footer-status tabular ${totalTrumpWons === currentTrumpMeta.cards ? 'ok' : 'warn'}`}>
-                        Tricks: {totalTrumpWons} / {currentTrumpMeta.cards}
-                      </div>
-                      <button
-                        className="btn-confirm-footer"
-                        disabled={!allTrumpWonsDone || totalTrumpWons !== currentTrumpMeta.cards}
-                        onClick={confirmTrumpRound}
-                      >
-                        Save Round →
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-            </section>
+                  {/* Phase 2: Tricks Won */}
+                  {phase === 'won' &&
+                    currentMeta.turnOrder.map((seatIdx, turnPos) => {
+                      const player = activeGame.players[seatIdx];
+                      const bid = draftBids[seatIdx] ?? 0;
+                      const won = draftWon[seatIdx];
+                      const otherWon = sumWon - (won ?? 0);
+                      const maxAllowed = currentMeta.cards - otherWon;
+                      const unfilledOthers = draftWon.filter(
+                        (v, i) => i !== seatIdx && v === null
+                      ).length;
+                      const exactForLast = unfilledOthers === 0 ? maxAllowed : null;
+                      const preview = won !== null ? scoreEntry(bid, won) : null;
 
-            <aside className={`pane-sheet ${viewTab === 'sheet' ? '' : 'mobile-hidden'}`}>
-              <div className="notebook-shell">
-                <div className="notebook-topbar">
-                  <span className="notebook-title">📓 Trump Score Sheet</span>
-                  <span>{trumpRounds.length}/19</span>
-                </div>
-                <div className="notebook-scroll">
-                  <table className="notebook-table">
-                    <thead>
-                      <tr>
-                        {activeGame.players.map((p) => (
-                          <th key={p.id}>{p.name}</th>
-                        ))}
-                        <th className="col-cards">Cards</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {ROUND_CARDS.map((cards, rIdx) => {
-                        const completed = trumpRounds[rIdx];
-                        const isCurrent = rIdx === trumpRounds.length;
-                        return (
-                          <tr
-                            key={rIdx}
-                            className={completed ? 'sheet-row-done' : isCurrent ? 'sheet-row-current' : ''}
+                      return (
+                        <div
+                          key={seatIdx}
+                          ref={(el) => {
+                            rowRefs.current[turnPos] = el;
+                          }}
+                          className={`turn-row ${won !== null ? 'entered' : ''} ${
+                            focusedTurnPos === turnPos ? 'active-focus' : ''
+                          }`}
+                          onClick={() => setFocusedTurnPos(turnPos)}
+                        >
+                          <div className="turn-row-head">
+                            <div className="turn-name">
+                              <span className="turn-index">{turnPos + 1}</span>
+                              <span>{player.name}</span>
+                              <span className="badge badge-blue">Called {bid}</span>
+                            </div>
+                            {preview ? (
+                              <span
+                                style={{
+                                  fontWeight: 900,
+                                  fontSize: '0.9rem',
+                                  color: preview.hit ? '#6ee7b7' : '#fca5a5',
+                                }}
+                              >
+                                {preview.notation} ({formatSigned(preview.delta)})
+                              </span>
+                            ) : (
+                              <span className="muted">Blue bar = Call</span>
+                            )}
+                          </div>
+                          <div
+                            className={`num-grid ${currentMeta.cards <= 5 ? 'compact-cols' : ''}`}
                           >
-                            {activeGame.players.map((_, pIdx) => {
-                              if (!completed) return <td key={pIdx} className="sheet-cell cell-empty">•</td>;
-                              const e = scoreEntry(completed.bids[pIdx], completed.won[pIdx]);
+                            {Array.from({ length: currentMeta.cards + 1 }, (_, n) => {
+                              const disabled = n > maxAllowed;
+                              const isExactHint = exactForLast === n && won !== n;
+                              const isBidMatch = n === bid;
                               return (
-                                <td key={pIdx} className={`sheet-cell ${e.hit ? 'cell-hit' : 'cell-miss'} tabular`}>
-                                  {e.notation}
-                                </td>
+                                <button
+                                  key={n}
+                                  disabled={disabled}
+                                  className={`num-btn ${won === n ? 'selected' : ''} ${
+                                    isBidMatch ? 'bid-marker' : ''
+                                  } ${isExactHint ? 'exact-hint' : ''}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handlePickWon(seatIdx, turnPos, n);
+                                  }}
+                                >
+                                  {n}
+                                </button>
                               );
                             })}
-                            <td className="col-cards tabular">{cards}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </aside>
-          </main>
-        </>
-      )}
-
-      {/* =========================================================================
-         SCREEN 3B: ACTIVE RUMMY 240 SCORER
-         ========================================================================= */}
-      {screen === 'play' && activeGame && activeGame.game_type === 'rummy240' && (
-        <>
-          <div className="tab-bar">
-            <div className="tab-bar-inner">
-              <button
-                className={`tab-btn ${viewTab === 'play' ? 'active' : ''}`}
-                onClick={() => setViewTab('play')}
-              >
-                🎴 Deal #{rummyRounds.length + 1}
-              </button>
-              <button
-                className={`tab-btn ${viewTab === 'sheet' ? 'active' : ''}`}
-                onClick={() => setViewTab('sheet')}
-              >
-                📓 Score Sheet ({rummyRounds.length} Deals)
-              </button>
-            </div>
-          </div>
-
-          <main className="workspace">
-            <section className={`pane-play ${viewTab === 'play' ? '' : 'mobile-hidden'}`}>
-              <div className="standings-mini" style={{ display: 'flex', gap: 5, overflowX: 'auto', paddingBottom: 4 }}>
-                {activeGame.players.map((p, idx) => {
-                  const s = rummyStatuses[idx];
-                  return (
-                    <div key={p.id} className={`mini-card ${s?.isEliminated ? 'elim-row' : ''}`} style={{ flex: '1 0 72px' }}>
-                      <div className="mini-name truncate">{p.name}</div>
-                      <div className="mini-score tabular" style={{ color: s?.isEliminated ? 'var(--rose-600)' : 'var(--felt-900)' }}>
-                        {s?.cumulativeScore ?? 0}
-                      </div>
-                      {s?.isEliminated && <div className="elim-badge">OUT</div>}
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="player-cards" style={{ marginTop: 10 }}>
-                {activeGame.players.map((p, idx) => {
-                  const status = rummyStatuses[idx];
-                  const currentPenalty = rummyScores[idx];
-                  const currentType = rummyTypes[idx];
-                  const isEliminated = status?.isEliminated;
-
-                  return (
-                    <div key={p.id} className={`player-card ${isEliminated ? 'elim-row' : ''}`}>
-                      <div className="player-card-header">
-                        <div className="player-left">
-                          <div className="turn-circle">{idx + 1}</div>
-                          <div className="player-info">
-                            <div className="player-name-row">
-                              <span className="player-name">{p.name}</span>
-                              {isEliminated && <span className="elim-badge">OUT (240+)</span>}
-                            </div>
-                            <div className="player-subline">
-                              <span>Total: <strong>{status?.cumulativeScore ?? 0} pts</strong></span>
-                              {currentPenalty !== null && !isEliminated && (
-                                <span style={{ color: currentPenalty === 0 ? 'var(--felt-700)' : 'var(--rose-600)' }}>
-                                  → Deal: +{currentPenalty} (New: {(status?.cumulativeScore ?? 0) + currentPenalty})
-                                </span>
-                              )}
-                            </div>
                           </div>
                         </div>
+                      );
+                    })}
 
-                        {!isEliminated && (
-                          <div className="player-right">
-                            <div className={`val-box tabular ${currentPenalty === 0 ? 'filled-bid' : currentPenalty !== null ? 'filled-won' : 'empty'}`}>
-                              {currentPenalty !== null ? `+${currentPenalty}` : '—'}
-                            </div>
-                          </div>
+                  {/* Sticky Action Bar (Mobile thumb-reach, inline on Desktop) */}
+                  <div className="sticky-action-bar">
+                    <div className="sticky-action-inner">
+                      <div className="sticky-meta">
+                        {phase === 'bid' ? (
+                          <>
+                            <strong>Calls: {bidsEnteredCount}/5</strong>
+                            <span className="muted">Sum: {sumBids}</span>
+                          </>
+                        ) : (
+                          <>
+                            <strong>
+                              Tricks: {sumWon}/{currentMeta.cards}
+                            </strong>
+                            <span className="muted">
+                              {remainingTricks === 0 ? 'Exact ✓' : `${remainingTricks} left`}
+                            </span>
+                          </>
                         )}
                       </div>
 
-                      {!isEliminated && (
-                        <div className="tap-drawer" style={{ paddingTop: 6 }}>
-                          <div className="rummy-btn-row">
-                            <button
-                              className={`rummy-quick-btn btn-show ${currentType === 'show' ? 'selected' : ''}`}
-                              onClick={() => setRummyScoreQuick(idx, 0, 'show')}
-                            >
-                              <span>🏆 Show</span>
-                              <span style={{ fontSize: 10 }}>0 pts</span>
-                            </button>
-                            <button
-                              className={`rummy-quick-btn btn-drop ${currentType === 'drop' ? 'selected' : ''}`}
-                              onClick={() => setRummyScoreQuick(idx, RUMMY_FIRST_DROP, 'drop')}
-                            >
-                              <span>🚪 1st Drop</span>
-                              <span style={{ fontSize: 10 }}>20 pts</span>
-                            </button>
-                            <button
-                              className={`rummy-quick-btn btn-mid ${currentType === 'middle' ? 'selected' : ''}`}
-                              onClick={() => setRummyScoreQuick(idx, RUMMY_MIDDLE_DROP, 'middle')}
-                            >
-                              <span>🏃 Mid Drop</span>
-                              <span style={{ fontSize: 10 }}>40 pts</span>
-                            </button>
-                            <button
-                              className={`rummy-quick-btn btn-full ${currentType === 'full' ? 'selected' : ''}`}
-                              onClick={() => setRummyScoreQuick(idx, RUMMY_FULL_COUNT, 'full')}
-                            >
-                              <span>💥 Full Count</span>
-                              <span style={{ fontSize: 10 }}>80 pts</span>
-                            </button>
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
-                            <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--ink-500)' }}>Manual Count:</span>
-                            <input
-                              type="number"
-                              min={0}
-                              max={80}
-                              className="seat-input"
-                              style={{ maxWidth: 80, padding: '4px 8px', background: '#fff', border: '1px solid var(--border-soft)', borderRadius: 8, textAlign: 'center' }}
-                              placeholder="0..80"
-                              value={currentType === 'manual' && currentPenalty !== null ? currentPenalty : ''}
-                              onChange={(e) => {
-                                const val = parseInt(e.target.value, 10);
-                                if (!isNaN(val) && val >= 0 && val <= 80) {
-                                  setRummyScoreQuick(idx, val, 'manual');
-                                }
-                              }}
-                            />
-                          </div>
-                        </div>
+                      {phase === 'bid' ? (
+                        <button
+                          className="btn btn-primary sticky-cta"
+                          disabled={!allBidsEntered}
+                          onClick={() => {
+                            haptic(12);
+                            setPhase('won');
+                            setFocusedTurnPos(0);
+                            window.scrollTo({ top: 0, behavior: 'smooth' });
+                          }}
+                        >
+                          {allBidsEntered
+                            ? `Lock Calls (${sumBids}) → Tricks Won`
+                            : `Enter ${5 - bidsEnteredCount} more call(s)`}
+                        </button>
+                      ) : (
+                        <button
+                          className="btn btn-primary sticky-cta"
+                          disabled={!allWonEntered || sumWon !== currentMeta.cards || isSubmitting}
+                          onClick={handleConfirmRound}
+                        >
+                          {isSubmitting
+                            ? 'Saving…'
+                            : sumWon === currentMeta.cards && allWonEntered
+                            ? `Save Round ${currentMeta.roundNumber} ✓`
+                            : `Assign all ${currentMeta.cards} tricks (${sumWon}/${currentMeta.cards})`}
+                        </button>
                       )}
                     </div>
-                  );
-                })}
-              </div>
+                  </div>
+                </section>
+              ) : (
+                /* Game Complete Podium */
+                <section className="card">
+                  <div className="card-title">
+                    <span>🏆 Match Complete!</span>
+                    <button
+                      className="btn btn-sm btn-danger"
+                      disabled={isSubmitting}
+                      onClick={handleUndoLastRound}
+                    >
+                      ↩ Undo Round 19
+                    </button>
+                  </div>
 
-              <div className="sticky-footer">
-                <div className="sticky-footer-inner">
-                  <button className="btn-secondary-md" onClick={undoRummyDeal} disabled={rummyRounds.length === 0}>
-                    ↩ Undo Deal
-                  </button>
-                  <button className="btn-confirm-footer" onClick={confirmRummyDeal}>
-                    Save Deal #{rummyRounds.length + 1} →
-                  </button>
-                </div>
-              </div>
-            </section>
+                  {(() => {
+                    const totals = computeTotals(activeGame.rounds);
+                    const ranked = activeGame.players
+                      .map((p, idx) => ({ name: p.name, score: totals[idx] }))
+                      .sort((a, b) => b.score - a.score);
+                    const topScore = ranked[0]?.score ?? 0;
 
-            <aside className={`pane-sheet ${viewTab === 'sheet' ? '' : 'mobile-hidden'}`}>
-              <div className="notebook-shell">
-                <div className="notebook-topbar">
-                  <span className="notebook-title">📓 Rummy 240 Score Sheet</span>
-                  <span style={{ fontSize: 11, color: 'var(--ink-500)' }}>Target: 240 Pts</span>
+                    return (
+                      <div style={{ display: 'grid', gap: 8, marginBottom: 14 }}>
+                        {ranked.map((r, i) => (
+                          <div
+                            key={r.name}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              padding: '12px 14px',
+                              borderRadius: 12,
+                              background:
+                                r.score === topScore ? 'var(--accent-soft)' : 'var(--bg)',
+                              border:
+                                r.score === topScore
+                                  ? '1.5px solid var(--accent)'
+                                  : '1px solid var(--border)',
+                              fontWeight: 800,
+                            }}
+                          >
+                            <span>
+                              {r.score === topScore ? '🏆' : `#${i + 1}`} {r.name}
+                            </span>
+                            <span>{formatSigned(r.score)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
+
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button className="btn btn-primary" style={{ flex: 1 }} onClick={copySummary}>
+                      📋 Copy Summary
+                    </button>
+                    <button
+                      className="btn btn-blue"
+                      style={{ flex: 1 }}
+                      onClick={() => {
+                        setSeats(activeGame.players);
+                        setView('setup');
+                      }}
+                    >
+                      Rematch (Same 5)
+                    </button>
+                  </div>
+                </section>
+              )}
+            </div>
+
+            {/* Right Column: Ruled Notebook Score Sheet */}
+            <div className={mobileTab === 'scorer' ? 'mobile-hidden' : ''}>
+              <div className="notebook">
+                <div className="notebook-header">
+                  <span>📓 Score Sheet (Tap row to edit)</span>
+                  <span>{activeGame.rounds.length}/19</span>
                 </div>
                 <div className="notebook-scroll">
                   <table className="notebook-table">
@@ -1409,216 +1230,247 @@ export default function CardGameScorerApp() {
                         {activeGame.players.map((p) => (
                           <th key={p.id}>{p.name}</th>
                         ))}
-                        <th className="col-cards">Deal</th>
+                        <th className="cell-cards">Cards</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {rummyRounds.length === 0 ? (
+                      {activeGame.rounds.length === 0 ? (
                         <tr>
-                          <td colSpan={activeGame.players.length + 1} style={{ padding: 20, color: '#64748b' }}>
-                            No deals completed yet. Tap 0 for show, 20/40 for drop, 80 for full count.
+                          <td colSpan={6} style={{ padding: 24, color: '#64748b' }}>
+                            No rounds completed yet.
                           </td>
                         </tr>
                       ) : (
-                        rummyRounds.map((rd, rIdx) => {
-                          const cumTotals = computeRummyTotals(activeGame.players, rummyRounds, rIdx + 1);
+                        activeGame.rounds.map((r, idx) => {
+                          const showSubtotal = idx !== 18 && idx in SUBTOTAL_CHECKPOINTS;
+                          const subtotals = showSubtotal
+                            ? computeTotals(activeGame.rounds, idx + 1)
+                            : null;
+                          const isFinal = r.roundNumber === 19;
+                          const finalTotals = isFinal ? computeTotals(activeGame.rounds) : null;
+
                           return (
-                            <tr key={rIdx} className="sheet-row-done">
-                              {activeGame.players.map((_, pIdx) => {
-                                const sc = rd.scores[pIdx];
-                                const cum = cumTotals[pIdx];
-                                const isOut = cum >= RUMMY_MAX_POINTS;
-                                return (
-                                  <td key={pIdx} className="sheet-cell tabular" style={{ color: isOut ? 'var(--rose-600)' : sc === 0 ? 'var(--felt-700)' : 'var(--ink-900)' }}>
-                                    <div style={{ fontSize: 13, fontWeight: 800 }}>+{sc}</div>
-                                    <div style={{ fontSize: 10, color: 'var(--ink-500)' }}>({cum})</div>
+                            <React.Fragment key={r.roundNumber}>
+                              {r.roundNumber === 11 && (
+                                <tr className="reversal-divider">
+                                  <td colSpan={6}>
+                                    🔄 ROTATION REVERSED (
+                                    {activeGame.initial_dir === 'CW' ? 'CW → ACW' : 'ACW → CW'})
                                   </td>
-                                );
-                              })}
-                              <td className="col-cards tabular">D{rIdx + 1}</td>
-                            </tr>
+                                </tr>
+                              )}
+                              <tr className="round-row" onClick={() => openRoundEditor(idx)}>
+                                {r.bids.map((bid, pIdx) => {
+                                  const res = scoreEntry(bid, r.won[pIdx]);
+                                  return (
+                                    <td
+                                      key={pIdx}
+                                      className={res.hit ? 'cell-hit' : 'cell-miss'}
+                                    >
+                                      {res.notation}
+                                    </td>
+                                  );
+                                })}
+                                <td className="cell-cards">{r.cards}</td>
+                              </tr>
+                              {subtotals && (
+                                <tr className="subtotal-row">
+                                  {subtotals.map((t, pIdx) => (
+                                    <td key={pIdx}>{formatSigned(t)}</td>
+                                  ))}
+                                  <td className="cell-cards">Σ</td>
+                                </tr>
+                              )}
+                              {finalTotals && (
+                                <tr className="final-row">
+                                  {finalTotals.map((t, pIdx) => (
+                                    <td key={pIdx}>{formatSigned(t)}</td>
+                                  ))}
+                                  <td className="cell-cards">END</td>
+                                </tr>
+                              )}
+                            </React.Fragment>
                           );
                         })
-                      )}
-                      {rummyRounds.length > 0 && (
-                        <tr className="row-final">
-                          {activeGame.players.map((_, pIdx) => {
-                            const isOut = rummyTotals[pIdx] >= RUMMY_MAX_POINTS;
-                            return (
-                              <td key={pIdx} className="tabular" style={{ color: isOut ? 'var(--rose-600)' : 'var(--felt-800)' }}>
-                                {rummyTotals[pIdx]} {isOut ? '❌' : ''}
-                              </td>
-                            );
-                          })}
-                          <td className="col-cards">TOT</td>
-                        </tr>
                       )}
                     </tbody>
                   </table>
                 </div>
               </div>
-            </aside>
-          </main>
-        </>
-      )}
-
-      {/* =========================================================================
-         SCREEN 4: CELEBRATION PODIUM WITH CONFETTI ANIMATION
-         ========================================================================= */}
-      {screen === 'gameover' && activeGame && (
-        <>
-          {/* 60fps Canvas Confetti Particles */}
-          <WinnerCelebrationCanvas />
-
-          <div className="podium-hero">
-            <div className="podium-trophy">🏆</div>
-            <div className="podium-kicker">
-              {activeGame.game_type === 'trump' ? '19 Rounds Complete' : 'Last Man Standing · Pool 240'}
-            </div>
-            <h1 className="podium-winner">
-              {activeGame.winner_names.join(' & ') || 'Champion'} Wins!
-            </h1>
-
-            <div className="podium-body" style={{ marginTop: 20 }}>
-              <div className="card-box">
-                <div className="section-head" style={{ marginBottom: 8 }}>
-                  <h2 className="section-title">Final Standings</h2>
-                </div>
-                <div className="rank-list">
-                  {activeGame.game_type === 'trump'
-                    ? rankPlayers(activeGame.players, computeTotals(activeGame.rounds as RoundRecord[]), activeGame.rounds as RoundRecord[]).map((p) => (
-                        <div key={p.name} className={`rank-row ${p.rank === 1 ? 'first' : ''}`}>
-                          <div className="rank-left">
-                            <div className="rank-badge">{p.rank === 1 ? '🥇' : p.rank === 2 ? '🥈' : p.rank === 3 ? '🥉' : `#${p.rank}`}</div>
-                            <span className="player-name">{p.name}</span>
-                          </div>
-                          <div className="tabular" style={{ fontSize: 18, fontWeight: 900 }}>
-                            {formatSigned(p.score)}
-                          </div>
-                        </div>
-                      ))
-                    : activeGame.players.map((p, idx) => {
-                        const score = rummyTotals[idx];
-                        const isWinner = activeGame.winner_names.includes(p.name);
-                        return (
-                          <div key={p.name} className={`rank-row ${isWinner ? 'first' : ''}`}>
-                            <div className="rank-left">
-                              <div className="rank-badge">{isWinner ? '🥇' : '❌'}</div>
-                              <span className="player-name">{p.name}</span>
-                            </div>
-                            <div className="tabular" style={{ fontSize: 18, fontWeight: 900, color: score >= 240 ? 'var(--rose-600)' : 'var(--felt-700)' }}>
-                              {score} pts {score >= 240 ? '(Eliminated)' : '(Survivor)'}
-                            </div>
-                          </div>
-                        );
-                      })}
-                </div>
-              </div>
-
-              <div className="action-grid" style={{ marginTop: 14 }}>
-                <button
-                  className="btn-action-card emerald"
-                  onClick={() => {
-                    setScreen('hub');
-                  }}
-                >
-                  🏠 Card Games Hub
-                </button>
-                <button
-                  className="btn-action-card"
-                  onClick={activeGame.game_type === 'trump' ? () => {} : copyRummySummary}
-                >
-                  📋 Copy Summary
-                </button>
-                <button
-                  className="btn-action-card"
-                  onClick={() => setScreen('history')}
-                >
-                  📜 Past Matches
-                </button>
-              </div>
             </div>
           </div>
         </>
       )}
 
-      {/* =========================================================================
-         SCREEN 5: PAST GAME HISTORY
-         ========================================================================= */}
-      {screen === 'history' && (
-        <div className="setup-bg">
-          <div className="setup-wrap">
-            <button
-              className="btn-ghost-light"
-              style={{ width: 'auto', padding: '6px 14px', marginBottom: 14 }}
-              onClick={() => setScreen('hub')}
-            >
-              ← Back to Card Games
+      {/* ==================== HISTORY VIEW ==================== */}
+      {view === 'history' && (
+        <section className="card">
+          <div className="card-title">
+            <span>Saved Games</span>
+            <button className="btn btn-sm" onClick={loadAllData}>
+              ↻ Refresh
             </button>
+          </div>
 
-            <div className="brand-header">
-              <h1 className="brand-title">Match History</h1>
-              <p className="brand-sub">Saved matches across Trump & Rummy 240</p>
-            </div>
-
-            <div className="game-tab-strip">
-              <button
-                className={`game-tab-btn ${historyFilter === 'all' ? 'active' : ''}`}
-                onClick={() => setHistoryFilter('all')}
-              >
-                All Games
-              </button>
-              <button
-                className={`game-tab-btn ${historyFilter === 'trump' ? 'active' : ''}`}
-                onClick={() => setHistoryFilter('trump')}
-              >
-                🃏 Trump ({games.filter((g) => g.game_type === 'trump').length})
-              </button>
-              <button
-                className={`game-tab-btn ${historyFilter === 'rummy240' ? 'active' : ''}`}
-                onClick={() => setHistoryFilter('rummy240')}
-              >
-                🎴 Rummy ({games.filter((g) => g.game_type === 'rummy240').length})
-              </button>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {games
-                .filter((g) => historyFilter === 'all' || g.game_type === historyFilter)
-                .map((g) => (
-                  <div key={g.id} className="card-box" style={{ background: '#fff' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <div>
-                        <strong>{g.game_type === 'trump' ? '🃏 Trump' : '🎴 Rummy 240'} #{g.id}</strong>
-                        <div style={{ fontSize: 12, color: 'var(--ink-500)', marginTop: 2 }}>
-                          {g.players.map((p) => p.name).join(', ')} ·{' '}
-                          {g.status === 'completed'
-                            ? `Winner: ${g.winner_names.join(', ')}`
-                            : `${g.rounds.length} rounds`}
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button className="btn-ok" style={{ padding: '6px 12px', minHeight: 36, fontSize: 12 }} onClick={() => resumeGame(g)}>
-                          {g.status === 'completed' ? 'View Sheet' : 'Resume'}
-                        </button>
-                        <button className="btn-danger" style={{ padding: '6px 10px', minHeight: 36, fontSize: 12 }} onClick={() => handleDeleteGame(g.id)}>
-                          ✕
-                        </button>
-                      </div>
+          {games.length === 0 ? (
+            <p className="muted">No games recorded in the database yet.</p>
+          ) : (
+            games.map((g) => {
+              const totals = computeTotals(g.rounds);
+              return (
+                <div key={g.id} className="history-item">
+                  <div>
+                    <div style={{ fontWeight: 800, marginBottom: 4 }}>
+                      {g.status === 'completed' ? '🏆' : '🟢'} Game #{g.id} •{' '}
+                      {g.rounds.length}/19 rounds
+                      {g.winner_names.length > 0 && ` • Winner: ${g.winner_names.join(', ')}`}
+                    </div>
+                    <div className="muted">
+                      {g.players
+                        .map((p, idx) => `${p.name} (${formatSigned(totals[idx])})`)
+                        .join(' • ')}
                     </div>
                   </div>
-                ))}
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button className="btn btn-sm btn-primary" onClick={() => openGame(g)}>
+                      {g.status === 'completed' ? 'View Sheet' : 'Resume'}
+                    </button>
+                    <button
+                      className="btn btn-sm btn-danger"
+                      onClick={() => handleDeleteGame(g.id)}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </section>
+      )}
+
+      {/* ==================== 19-ROUND SCHEDULE MODAL ==================== */}
+      {showSchedule && activeGame && (
+        <div className="modal-backdrop" onClick={() => setShowSchedule(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="card-title">
+              <span>19-Round Serving & Turn Schedule</span>
+              <button className="btn btn-sm" onClick={() => setShowSchedule(false)}>
+                Close
+              </button>
             </div>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
+              <thead>
+                <tr style={{ borderBottom: '1px solid var(--border)', color: 'var(--muted)' }}>
+                  <th style={{ padding: 6 }}>Rd</th>
+                  <th>Cards</th>
+                  <th>Dir</th>
+                  <th>🃏 Serving</th>
+                  <th>▶ 1st Player</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ROUND_CARDS.map((_, idx) => {
+                  const m = getRoundMeta(idx, activeGame.first_player_idx, activeGame.initial_dir);
+                  const isCurrent = idx === activeGame.rounds.length;
+                  return (
+                    <tr
+                      key={idx}
+                      style={{
+                        borderBottom: '1px solid var(--border)',
+                        background: isCurrent ? 'rgba(59,130,246,0.2)' : 'transparent',
+                        textAlign: 'center',
+                      }}
+                    >
+                      <td style={{ padding: 7, fontWeight: 800 }}>{m.roundNumber}</td>
+                      <td>{m.cards}</td>
+                      <td>{m.activeDir === 'CW' ? '↻' : '↺'}</td>
+                      <td>{activeGame.players[m.serverIdx].name}</td>
+                      <td>{activeGame.players[m.starterIdx].name}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         </div>
       )}
 
-      {/* Toast Notification */}
-      {toast && (
-        <div className="toast-root">
-          <div className={`toast-pill ${toast.tone}`}>{toast.msg}</div>
+      {/* ==================== EDIT ROUND MODAL ==================== */}
+      {editingRoundIdx !== null && activeGame && (
+        <div className="modal-backdrop" onClick={() => setEditingRoundIdx(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="card-title">
+              <span>
+                Edit Round {editingRoundIdx + 1} ({ROUND_CARDS[editingRoundIdx]} cards)
+              </span>
+              <button className="btn btn-sm" onClick={() => setEditingRoundIdx(null)}>
+                Cancel
+              </button>
+            </div>
+
+            {activeGame.players.map((p, idx) => (
+              <div key={p.id} className="turn-row">
+                <div style={{ fontWeight: 800, marginBottom: 6 }}>{p.name}</div>
+                <div className="muted" style={{ marginBottom: 4 }}>
+                  Bid:
+                </div>
+                <div
+                  className={`num-grid ${ROUND_CARDS[editingRoundIdx] <= 5 ? 'compact-cols' : ''}`}
+                  style={{ marginBottom: 8 }}
+                >
+                  {Array.from({ length: ROUND_CARDS[editingRoundIdx] + 1 }, (_, n) => (
+                    <button
+                      key={n}
+                      className={`num-btn ${editBids[idx] === n ? 'selected' : ''}`}
+                      onClick={() => {
+                        haptic(8);
+                        const next = [...editBids];
+                        next[idx] = n;
+                        setEditBids(next);
+                      }}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+                <div className="muted" style={{ marginBottom: 4 }}>
+                  Tricks Won:
+                </div>
+                <div
+                  className={`num-grid ${ROUND_CARDS[editingRoundIdx] <= 5 ? 'compact-cols' : ''}`}
+                >
+                  {Array.from({ length: ROUND_CARDS[editingRoundIdx] + 1 }, (_, n) => (
+                    <button
+                      key={n}
+                      className={`num-btn ${editWon[idx] === n ? 'selected' : ''}`}
+                      onClick={() => {
+                        haptic(8);
+                        const next = [...editWon];
+                        next[idx] = n;
+                        setEditWon(next);
+                      }}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+
+            <button
+              className="btn btn-primary"
+              style={{ width: '100%', padding: 13, marginTop: 6 }}
+              disabled={isSubmitting}
+              onClick={saveEditedRound}
+            >
+              Save Changes (Won: {editWon.reduce((a, b) => a + b, 0)}/{ROUND_CARDS[editingRoundIdx]})
+            </button>
+          </div>
         </div>
       )}
+
+      {toast && <div className="toast">{toast}</div>}
     </div>
   );
 }
