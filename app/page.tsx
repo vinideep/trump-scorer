@@ -594,7 +594,7 @@ export default function TrumpScorerPage() {
               {seats.map((seat, idx) => (
                 <div key={idx} className={`seat-card ${seat ? 'filled' : ''}`}>
                   <div className="seat-top">
-                    <span>Seat {idx + 1}</span>
+                    <span className="seat-badge-num">{idx + 1}</span>
                     {seat && (
                       <div className="seat-controls">
                         <button
@@ -743,44 +743,65 @@ export default function TrumpScorerPage() {
             </div>
 
             <div style={{ marginBottom: 14 }}>
-              <div className="muted" style={{ marginBottom: 6 }}>
-                Initial Direction (reverses automatically after 1-card Round 10)
+              <div className="muted" style={{ marginBottom: 6, fontWeight: 700 }}>
+                INITIAL ROTATION DIRECTION
               </div>
-              <div className="pill-row">
+              <div className="dir-segment">
                 <button
-                  className={`pill-btn ${initialDir === 'CW' ? 'active' : ''}`}
+                  className={`dir-btn ${initialDir === 'CW' ? 'active' : ''}`}
                   onClick={() => {
                     haptic(8);
                     setInitialDir('CW');
                   }}
                 >
-                  ↻ Clockwise → Anti-Clockwise
+                  <span>↻ Clockwise</span>
+                  <small>Flips to ↺ ACW after R10</small>
                 </button>
                 <button
-                  className={`pill-btn ${initialDir === 'ACW' ? 'active' : ''}`}
+                  className={`dir-btn ${initialDir === 'ACW' ? 'active' : ''}`}
                   onClick={() => {
                     haptic(8);
                     setInitialDir('ACW');
                   }}
                 >
-                  ↺ Anti-Clockwise → Clockwise
+                  <span>↺ Anti-Clockwise</span>
+                  <small>Flips to ↻ CW after R10</small>
                 </button>
               </div>
             </div>
 
             <div className="preview-box" style={{ marginBottom: 14 }}>
-              <div>
-                <strong>Round 1 (10 cards • {r1Preview.activeDir === 'CW' ? '↻ CW' : '↺ ACW'}):</strong>{' '}
-                🃏 Serving: <strong>{seats[r1Preview.serverIdx]?.name ?? `Seat ${r1Preview.serverIdx + 1}`}</strong>
-                {' • '}▶ 1st: <strong>{seats[r1Preview.starterIdx]?.name ?? `Seat ${r1Preview.starterIdx + 1}`}</strong>
+              <div className="preview-header">
+                <span>ROUND 1 PREVIEW (10 CARDS)</span>
+                <span className="muted">
+                  {r1Preview.activeDir === 'CW' ? '↻ Clockwise' : '↺ Anti-Clockwise'}
+                </span>
               </div>
-              <div className="muted">
-                Order: {r1Preview.turnOrder.map((i) => seats[i]?.name ?? `S${i + 1}`).join(' → ')}
+
+              <div className="preview-roles">
+                <div className="role-card serving">
+                  <span>🃏 Serving</span>
+                  <strong>
+                    {seats[r1Preview.serverIdx]?.name ?? `Seat ${r1Preview.serverIdx + 1}`}
+                  </strong>
+                </div>
+                <div className="role-card starter">
+                  <span>▶ 1st Player</span>
+                  <strong>
+                    {seats[r1Preview.starterIdx]?.name ?? `Seat ${r1Preview.starterIdx + 1}`}
+                  </strong>
+                </div>
               </div>
-              <div style={{ borderTop: '1px solid var(--border)', paddingTop: 6 }}>
-                <strong>Round 11 Reversal (2 cards • {r11Preview.activeDir === 'CW' ? '↻ CW' : '↺ ACW'}):</strong>{' '}
-                🃏 Serving: <strong>{seats[r11Preview.serverIdx]?.name ?? `Seat ${r11Preview.serverIdx + 1}`}</strong>
-                {' • '}▶ 1st: <strong>{seats[r11Preview.starterIdx]?.name ?? `Seat ${r11Preview.starterIdx + 1}`}</strong>
+
+              <div className="order-strip">
+                {r1Preview.turnOrder.map((i) => seats[i]?.name ?? `Player ${i + 1}`).join(' → ')}
+              </div>
+
+              <div className="reversal-note">
+                🔄 Rotation reverses after Round 10 (1 card) → Round 11 (
+                {r11Preview.activeDir === 'CW' ? '↻ Clockwise' : '↺ Anti-Clockwise'}): 🃏{' '}
+                {seats[r11Preview.serverIdx]?.name ?? `Seat ${r11Preview.serverIdx + 1}`} serves to ▶{' '}
+                {seats[r11Preview.starterIdx]?.name ?? `Seat ${r11Preview.starterIdx + 1}`}
               </div>
             </div>
 
@@ -820,8 +841,8 @@ export default function TrumpScorerPage() {
                     {formatSigned(score)}
                   </div>
                   <div className="live-player-role">
-                    {isServing && <span style={{ color: '#fcd34d' }}>🃏 SERVE</span>}
-                    {isStarter && <span style={{ color: '#6ee7b7' }}>▶ 1ST</span>}
+                    {isServing && <span style={{ color: 'var(--gold-text)' }}>🃏 SERVE</span>}
+                    {isStarter && <span style={{ color: 'var(--accent)' }}>▶ 1ST</span>}
                   </div>
                 </div>
               );
@@ -863,7 +884,7 @@ export default function TrumpScorerPage() {
                   <div className="card-title">
                     <span>
                       Round {currentMeta.roundNumber}/19 •{' '}
-                      <span style={{ color: '#6ee7b7' }}>
+                      <span style={{ color: 'var(--accent)' }}>
                         {currentMeta.cards} {currentMeta.cards === 1 ? 'Card' : 'Cards'}
                       </span>
                     </span>
@@ -997,7 +1018,7 @@ export default function TrumpScorerPage() {
                             </div>
                             <span className="muted">
                               Call:{' '}
-                              <strong style={{ color: val !== null ? '#6ee7b7' : undefined }}>
+                              <strong style={{ color: val !== null ? 'var(--accent)' : undefined }}>
                                 {val === null ? '—' : val}
                               </strong>
                             </span>
@@ -1058,7 +1079,7 @@ export default function TrumpScorerPage() {
                                 style={{
                                   fontWeight: 900,
                                   fontSize: '0.9rem',
-                                  color: preview.hit ? '#6ee7b7' : '#fca5a5',
+                                  color: preview.hit ? 'var(--accent)' : 'var(--red)',
                                 }}
                               >
                                 {preview.notation} ({formatSigned(preview.delta)})
